@@ -1631,56 +1631,181 @@ class TencentClient:
             result.append(item)
         return result
 
-    async def capture_login_qr(self) -> str | None:
-        """进入登录页，截取二维码区域；找不到元素时回退整页截图。"""
-        logger.info("打开登录页并抓取二维码")
+    async def open_login_page(self, timeout_ms: int = 20000) -> None:
+        """直接打开登录页。
+
+        扫码流程完全不需要活动页（活动页带视频/广告/埋点，是整条链路里最重的一步），
+        旧实现在抓二维码前先加载活动页 + wait_csrf，白等十几秒。
+        """
+        if self.page is None:
+            raise RuntimeError("页面未初始化")
+        started = time.monotonic()
         await self.page.goto(
             current_activity().login_url,
             wait_until="domcontentloaded",
-            timeout=45000,
+            timeout=timeout_ms,
+        )
+        logger.info("登录页已打开 (%.0fms)", (time.monotonic() - started) * 1000)
+
+    async def start_for_qr(self) -> None:
+        """扫码专用启动：只开登录页，不加载活动页、不等 CSRF。"""
+        self._context = await browser_pool.new_context(
+            self._storage_state,
+            self._proxy,
         )
         try:
-            await self.page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:  # noqa: BLE001
-            pass
-        await asyncio.sleep(1)
+            self.page = await self._context.new_page()
+            # 登录页 DOM 简单，默认超时压短，失败立刻重试而不是干等 30s
+            self.page.set_default_timeout(15000)
+            await self.open_login_page()
+        except Exception:
+            await self.close()
+            raise
 
-        # 部分页面默认是账号密码登录，尝试切到扫码页签
+    async def _find_qr_box(self, timeout: float) -> str | None:
+        """在限定时间内轮询二维码元素，命中即截图返回。"""
+        if self.page is None:
+            return None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for selector in QR_SELECTORS:
+                try:
+                    locator = self.page.locator(selector).first
+                    if not await locator.count():
+                        continue
+                    if not await locator.is_visible():
+                        continue
+                    box = await locator.bounding_box()
+                    if not box or box["width"] < 80 or box["height"] < 80:
+                        continue
+                    # PNG 体积过滤 loading spinner 之类的占位图
+                    png = await locator.screenshot(type="png")
+                    if png and len(png) > 5000:
+                        return png_bytes_to_data_url(png)
+                except Exception:  # noqa: BLE001
+                    continue
+            await asyncio.sleep(0.2)
+        return None
+
+    async def _switch_to_qr_tab(self) -> bool:
+        """登录页可能默认停在账号密码 tab，点一次扫码 tab 即可。"""
+        if self.page is None:
+            return False
         for text in ("微信扫码", "扫码登录", "二维码登录"):
             try:
                 locator = self.page.get_by_text(text, exact=False).first
                 if await locator.count() and await locator.is_visible():
-                    await locator.click()
-                    await asyncio.sleep(1)
-                    break
+                    await locator.click(timeout=2000)
+                    await asyncio.sleep(0.3)
+                    return True
             except Exception:  # noqa: BLE001
                 continue
+        return False
 
-        # 代理链路较慢时二维码 iframe 需要更长时间加载；
-        # 用 PNG 体积过滤掉 loading spinner 之类的占位图。
-        for _ in range(20):
-            for selector in QR_SELECTORS:
-                try:
-                    locator = self.page.locator(selector).first
-                    if await locator.count() and await locator.is_visible():
-                        box = await locator.bounding_box()
-                        if box and box["width"] >= 80 and box["height"] >= 80:
-                            png = await locator.screenshot(type="png")
-                            if png and len(png) > 5000:
-                                return png_bytes_to_data_url(png)
-                except Exception:  # noqa: BLE001
-                    continue
-            await asyncio.sleep(0.5)
+    async def _qr_expired(self) -> bool:
+        """页面上是否出现了「二维码已失效 / 点击刷新」之类提示。"""
+        if self.page is None:
+            return False
+        for text in (
+            "二维码已失效",
+            "二维码已过期",
+            "已过期",
+            "点击刷新",
+            "刷新二维码",
+        ):
+            try:
+                locator = self.page.get_by_text(text, exact=False).first
+                if await locator.count() and await locator.is_visible():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
+    async def _refresh_qr_in_place(self) -> bool:
+        """让腾讯重新下发二维码：优先点页面自带刷新，退化为重载登录页。"""
+        if self.page is None:
+            return False
+        for text in ("点击刷新", "刷新二维码", "刷新"):
+            try:
+                locator = self.page.get_by_text(text, exact=False).first
+                if await locator.count() and await locator.is_visible():
+                    await locator.click(timeout=2000)
+                    await asyncio.sleep(0.4)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
         try:
-            png = await self.page.screenshot(type="png", full_page=False)
-            if png and len(png) > 5000:
-                return png_bytes_to_data_url(png)
-            logger.warning("登录二维码疑似未加载完成")
-            return None
+            await self.page.reload(wait_until="domcontentloaded", timeout=15000)
+            await asyncio.sleep(0.3)
+            return True
         except Exception:  # noqa: BLE001
-            logger.exception("登录二维码截图失败")
-            return None
+            logger.debug("重载登录页失败", exc_info=True)
+            return False
+
+    async def capture_login_qr(
+        self,
+        attempts: int = 2,
+        force_fresh: bool = False,
+    ) -> str | None:
+        """抓取登录二维码（快路径 + 失败重试）。
+
+        与旧实现的差异：
+        - 不再等 networkidle（登录页埋点常驻，几乎必然等满 15s）；
+        - 先探测二维码是否已就绪，已就绪就不点 tab，省掉一次点击 + sleep；
+        - 找不到元素时重新打开登录页重试，而不是直接把会话判死；
+        - 不再回退整页截图（整页图前端当成二维码显示，用户根本扫不了）。
+        """
+        started = time.monotonic()
+        attempts = max(1, attempts)
+        # 刷新场景（页面已经在登录页）：先就地取图，不重新导航，
+        # 否则每次刷新都要多花一次页面加载的时间。
+        # 但页面上的码可能已经失效（腾讯码 2~3 分钟过期），
+        # 此时必须先让页面重新取码，否则会把一张「已过期」的灰码当新码返回。
+        if self.page is not None and "login" in (self.page.url or "").lower():
+            expired = await self._qr_expired()
+            if expired or force_fresh:
+                logger.info(
+                    "二维码需要重新下发（expired=%s, force=%s）",
+                    expired,
+                    force_fresh,
+                )
+                await self._refresh_qr_in_place()
+            image = await self._find_qr_box(1.0)
+            if image:
+                logger.info(
+                    "二维码就地刷新 (耗时 %.0fms)",
+                    (time.monotonic() - started) * 1000,
+                )
+                return image
+        for attempt in range(1, attempts + 1):
+            try:
+                await self.open_login_page()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "第 %s/%s 次打开登录页失败", attempt, attempts, exc_info=True
+                )
+                continue
+
+            image = await self._find_qr_box(2.5)
+            tab_clicked = False
+            if image is None:
+                tab_clicked = await self._switch_to_qr_tab()
+                image = await self._find_qr_box(5.0 if tab_clicked else 6.0)
+            if image:
+                logger.info(
+                    "登录二维码就绪 (attempt=%s, tab_clicked=%s, 耗时 %.0fms)",
+                    attempt,
+                    tab_clicked,
+                    (time.monotonic() - started) * 1000,
+                )
+                return image
+            logger.warning("第 %s/%s 次未抓到二维码元素，重试", attempt, attempts)
+
+        logger.warning(
+            "未能抓取登录二维码（总耗时 %.0fms）",
+            (time.monotonic() - started) * 1000,
+        )
+        return None
 
     def _goods_param(self) -> dict:
         return {

@@ -160,10 +160,15 @@ async def start_login(
         raise
 
     try:
-        await client.start()
+        qr_started = time.monotonic()
+        # 扫码只需要登录页；旧实现先加载活动页（视频/广告/埋点）+ 等 CSRF，
+        # 白等十几秒才开始抓二维码。
+        await client.start_for_qr()
 
-        # 必须由接口确认已登录，不能只看 skey Cookie（扫码流程中 Cookie 会提前出现）
-        if await client.check_login(strict=True):
+        # 老登录态还没彻底失效时，登录页本身就带着 skey：
+        # 先回活动页做两次强确认，能确认就复用，省掉一次扫码。
+        # （必须由接口确认，不能只看 Cookie —— 扫码过程中 Cookie 会提前出现）
+        if await client.has_login_cookie() and await client.confirm_login():
             session.csrf_token = (
                 await client.capture_csrf_token(timeout=5) or csrf_token
             )
@@ -186,7 +191,11 @@ async def start_login(
 
         session.qr_image = qr_image
         session.status = "waiting_qr"
-        logger.info("登录二维码已生成，等待扫码: %s", key)
+        logger.info(
+            "登录二维码已生成，等待扫码: %s（从启动到出码 %.0fms）",
+            key,
+            (time.monotonic() - qr_started) * 1000,
+        )
         session.task = asyncio.create_task(_poll_login(session))
         return session
     except Exception as exc:  # noqa: BLE001
@@ -202,17 +211,33 @@ async def _poll_login(session: LoginSession) -> None:
     deadline = time.monotonic() + settings.login_qr_timeout
     try:
         while time.monotonic() < deadline:
-            await asyncio.sleep(2)
+            # 1s 轮询：扫码确认到落地通常 1~3s，2s 会让前端多等一拍
+            await asyncio.sleep(1)
             try:
-                state = await session.client.probe_login_state()
-                if state == "not-logged":
-                    continue
-                if state == "unknown":
-                    # 还停留在登录页时不要跳走，避免打断扫码回调
-                    page = session.client.page
-                    if page is not None and "login" in page.url.lower():
-                        continue
+                page = session.client.page
+                if page is None or page.is_closed():
+                    # 浏览器进程被回收 / 页面崩溃：立刻给出可重试的失败，
+                    # 不要假装还在等扫码、让前端空转 300s。
+                    session.status = "failed"
+                    session.error = "浏览器页面已断开，请重新获取二维码"
+                    logger.warning("扫码会话页面已断开: %s", session.key)
+                    return
+                on_login_page = (
+                    page is not None and "login" in page.url.lower()
+                )
+                if on_login_page:
+                    # 还停在登录页：只做最轻的 Cookie 探测，
+                    # 绝不在登录页上跳转（会打断扫码回调）
                     if not await session.client.has_login_cookie():
+                        continue
+                else:
+                    state = await session.client.probe_login_state()
+                    if state == "not-logged":
+                        continue
+                    if (
+                        state == "unknown"
+                        and not await session.client.has_login_cookie()
+                    ):
                         continue
 
                 # 已登录：回活动页连续确认两次再落库，避免保存半成品登录态
@@ -253,6 +278,37 @@ async def _poll_login(session: LoginSession) -> None:
             )
         finally:
             _release_slot(session)
+
+
+async def refresh_qr(key: str) -> LoginSession | None:
+    """刷新二维码：复用已打开的会话页面重新截一次，不重建上下文。
+
+    腾讯二维码有效期只有 2~3 分钟。旧实现只能重新 start —— 重新分配代理、
+    重开浏览器上下文、重走整条链路，既慢又会把用户正在扫的会话顶掉。
+    """
+    session = _sessions.get(key)
+    if session is None:
+        return None
+    if session.status != "waiting_qr" or session.client.page is None:
+        return session
+    try:
+        # 码已经挂了 2 分钟以上：腾讯侧大概率已失效，强制让页面重新下发
+        age = time.monotonic() - session.created_at
+        image = await session.client.capture_login_qr(
+            attempts=1,
+            force_fresh=age > 120,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("刷新二维码失败: %s", key, exc_info=True)
+        return session
+    if image:
+        session.qr_image = image
+        # 刷新即续期，避免刚刷完就被判超时
+        session.created_at = time.monotonic()
+        logger.info("二维码已刷新: %s", key)
+    else:
+        logger.warning("刷新二维码未取到图像: %s", key)
+    return session
 
 
 async def stop_login(key: str) -> None:

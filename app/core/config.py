@@ -60,7 +60,9 @@ class Settings(BaseSettings):
     browser_headless: bool = True
     # 最后一个浏览器 context 关闭后，等待这段时间再销毁 Chromium/Playwright。
     # 短宽限期可复用紧邻的扫码/抢购任务；设为 0 即立即销毁。
-    browser_idle_shutdown_seconds: float = 3.0
+    # 默认给到 15s：扫码会话在「刷新二维码/切 tab」的瞬间可能出现 context 计数为 0
+    # 的空窗，3s 太短，会把正在扫码的浏览器进程直接销毁。
+    browser_idle_shutdown_seconds: float = 15.0
     login_qr_timeout: int = 300
     login_max_concurrency: int = 3
     login_queue_timeout: float = 30.0

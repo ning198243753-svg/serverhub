@@ -611,6 +611,38 @@ async def login_status(key: str, db: DbSession) -> LoginStatusResponse:
 
 
 @router.post(
+    "/{key}/login/qr",
+    response_model=LoginStatusResponse,
+    summary="刷新登录二维码（复用当前会话，不重建浏览器上下文）",
+    dependencies=[Depends(rate_limit_public)],
+)
+async def refresh_login_qr(key: str, db: DbSession) -> LoginStatusResponse:
+    card = await _get_card(db, key)
+    if _login_worker_bases() and not settings.login_worker_mode:
+        data = await _forward_login(
+            "POST", f"/keys/{card.key}/login/qr", card_key=card.key
+        )
+        return LoginStatusResponse(**data)
+
+    session = await login_manager.refresh_qr(card.key)
+    if session is None:
+        return LoginStatusResponse(
+            key=card.key,
+            status="idle",
+            login_status=card.login_status,
+            qr_code_image=card.qr_image,
+            message="尚未启动登录，请先获取二维码",
+        )
+    return LoginStatusResponse(
+        key=card.key,
+        status=session.status,
+        login_status=card.login_status,
+        qr_code_image=session.qr_image or card.qr_image,
+        message="二维码已刷新" if session.qr_image else "二维码刷新失败，请重新获取",
+    )
+
+
+@router.post(
     "/{key}/login/reset",
     response_model=LoginStatusResponse,
     summary="清除卡密登录态",
