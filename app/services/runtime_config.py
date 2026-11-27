@@ -164,6 +164,19 @@ _WHITELIST: tuple[Tunable, ...] = (
         128,
         "请求",
     ),
+    _int(
+        "seckill_http_max_inflight_direct",
+        GROUP_CONCURRENCY,
+        "无代理出口（共用本机 IP）时同时在途的请求上限，0=不限",
+        0,
+        64,
+        "请求",
+    ),
+    _bool(
+        "seckill_http_browser_headers",
+        GROUP_BEHAVIOR,
+        "HTTP 通道补齐 Chrome 风格请求头（sec-ch-ua / accept-language / priority）",
+    ),
     # ---- 时序 ----
     _int("seckill_advance_ms", GROUP_TIMING, "浏览器通道的提前量", 0, 10000, "毫秒"),
     _int("seckill_http_advance_ms", GROUP_TIMING, "HTTP 通道的固定提前量", 0, 10000, "毫秒"),

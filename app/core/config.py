@@ -154,6 +154,13 @@ class Settings(BaseSettings):
     seckill_http_concurrency: int = 3
     # 每个出口 IP 同时在途的请求上限（多个账号共用一个 IP 时按 IP 限流）
     seckill_http_max_inflight_per_slot: int = 6
+    # 没有代理出口、直接用本机公网 IP 时的共享在途上限。
+    # 5 张卡共用一个 IP 时，如果各自放开并发，会互相把对方打进 408 惩罚态
+    # （408 是按 IP 判的硬惩罚）。0 表示不限制（不建议）。
+    seckill_http_max_inflight_direct: int = 4
+    # HTTP 通道是否补齐 Chrome 风格的请求头（sec-ch-ua / accept-language / priority）。
+    # 这些头缺了，是「明显不是浏览器」的低成本识别信号；补上不影响任何业务语义。
+    seckill_http_browser_headers: bool = True
     # 开抢后每收到一个正常响应就把并发 +N，逐步逼近上限（AIMD 加压步长）
     seckill_http_ramp_step: int = 1
     seckill_http_interval_ms: int = 120

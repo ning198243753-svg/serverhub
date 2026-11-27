@@ -324,17 +324,11 @@ async def check_goods_available(
                 "goods": [{"act_id": act.act_id}],
                 "preview": 1,
             },
-            headers={
-                "User-Agent": USER_AGENT,
-                "Content-Type": "application/json",
-                "Origin": "https://cloud.tencent.com",
-                "Referer": act.activity_url,
-                "Cookie": cookie_header,
-                "x-csrf-token": str(csrf_token).strip(),
-                "sec-fetch-site": "same-site",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-dest": "empty",
-            },
+            # 与真实下单复用同一套头：探测和开火必须长得一样，
+            # 否则「探测通过、开火被拒」会变成难以解释的现场
+            headers=_http_purchase_headers(
+                cookie_header, str(csrf_token).strip(), act
+            ),
         )
         if response.status_code >= 400:
             return {"code": response.status_code, "msg": response.text[:200]}
@@ -385,8 +379,21 @@ class CsrfRejected(Exception):
     """do-goods 返回 CSRF-ERROR，token 已失效，需要浏览器刷新。"""
 
 
+# HTTP 通道尽量对齐「Chrome 页面里的一段 fetch」。缺 sec-ch-ua / accept-language /
+# priority 这几个头，是最容易被边缘风控拿来做低成本识别的信号（TLS 指纹仍然无法
+# 完全对齐，但头部一致性能把「明显不是浏览器」这一档风险消掉）。
+_CHROME_UA_HINTS = {
+    "accept": "*/*",
+    "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "priority": "u=1, i",
+    "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+
+
 def _http_purchase_headers(cookie_header: str, csrf_token: str, act) -> dict:  # noqa: ANN001
-    return {
+    headers = {
         "User-Agent": USER_AGENT,
         "Content-Type": "application/json",
         "Origin": "https://cloud.tencent.com",
@@ -397,6 +404,9 @@ def _http_purchase_headers(cookie_header: str, csrf_token: str, act) -> dict:  #
         "sec-fetch-mode": "cors",
         "sec-fetch-dest": "empty",
     }
+    if settings.seckill_http_browser_headers:
+        headers.update(_CHROME_UA_HINTS)
+    return headers
 
 
 async def do_goods_http_once(
@@ -501,21 +511,32 @@ async def probe_login_auth(
 
 
 class _SlotInflight:
-    """按出口（代理地址）限制同时在途的请求数。
+    """按出口限制同时在途的请求数。
 
     多个账号可能共用一个出口 IP；窗口内限频是按 IP/账号算的，
     如果每个账号都放开并发，叠加起来会互相把对方限频（实测 6 并发就 408）。
     这里按 IP 卡上限，账号内并发再高也不会超过它。
+
+    **没有代理出口时同样要限**：那种情况下所有任务共用本机公网 IP，
+    比代理场景更需要一个共享上限，否则 5 张卡在同一秒各发 8 发，
+    只会一起被判 408（惩罚按 IP 算，且持续数分钟）。
     """
+
+    DIRECT_KEY = "direct"
 
     def __init__(self) -> None:
         self._limits: dict[tuple[int, str], asyncio.Semaphore] = {}
 
     def acquire(self, proxy: str | None) -> asyncio.Semaphore | None:
-        limit = settings.seckill_http_max_inflight_per_slot
-        if not proxy or limit <= 0:
+        loop_id = id(asyncio.get_running_loop())
+        if proxy:
+            limit = settings.seckill_http_max_inflight_per_slot
+            key = (loop_id, proxy)
+        else:
+            limit = settings.seckill_http_max_inflight_direct
+            key = (loop_id, self.DIRECT_KEY)
+        if limit <= 0:
             return None
-        key = (id(asyncio.get_running_loop()), proxy)
         sem = self._limits.get(key)
         if sem is None:
             sem = asyncio.Semaphore(limit)
