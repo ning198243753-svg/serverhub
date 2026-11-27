@@ -1,14 +1,16 @@
 import json
+import logging
 import re
 import zlib
 from datetime import datetime
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 
-from app.api.deps import DbSession, rate_limit_public, require_admin
+from app.api.deps import DbSession, client_ip, rate_limit_public, require_admin
 from app.core.config import settings
+from app.core.ratelimit import allow
 from app.core.timeutil import now_local
 from app.models.card_key import CardKey, utcnow
 from app.schemas.key import (
@@ -36,7 +38,85 @@ from app.services.time_sync import sync_time_offset
 
 router = APIRouter(prefix="/keys", tags=["keys"])
 
+logger = logging.getLogger(__name__)
+
 _KEY_RE = re.compile(CARD_KEY_PATTERN)
+
+# 卡密 key 是可猜测的（KM-YYYY-XXXX-XXXX），而 /login/status、/purchase/status
+# 会以 404/200 的差异回答「这张卡密是否存在」。这两个端点前端约 2s 轮询一次，
+# 不能直接套业务接口的 120/min，但必须限速，否则就是一条无限速的卡密枚举通道。
+_STATUS_POLL_MULTIPLIER = 6
+
+
+async def rate_limit_key_status(request: Request) -> None:
+    """卡密状态轮询专用限速（按 IP 每分钟）。"""
+    base = settings.public_rate_limit_per_minute
+    if base <= 0:
+        return
+    limit = base * _STATUS_POLL_MULTIPLIER
+    if not allow("key_status", client_ip(request), limit, 60.0):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="请求过于频繁，请稍后再试",
+        )
+
+
+# 对外错误文案里不能出现代理出口（可能带凭据）与内网地址
+_PROXY_URL_RE = re.compile(
+    r"\b(?:socks5h?|socks4a?|https?|wss?)://[^\s'\"<>]+", re.IGNORECASE
+)
+_PUBLIC_ERROR_MAX_LEN = 200
+
+
+def public_error_text(text: str | None) -> str | None:
+    """把内部错误文案裁剪成可以给终端客户看的形式。"""
+    if not text:
+        return None
+    cleaned = _PROXY_URL_RE.sub("<代理出口>", str(text))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > _PUBLIC_ERROR_MAX_LEN:
+        cleaned = cleaned[: _PUBLIC_ERROR_MAX_LEN - 1] + "…"
+    return cleaned or None
+
+
+def batch_message(snap: dict | None) -> str:
+    """把排队快照翻成一句人话——前端现有页面直接显示 message 即可看到批次。"""
+    if not snap:
+        return ""
+    if snap.get("status") == "running":
+        no = snap.get("batch_no")
+        session = snap.get("batch_session") or ""
+        return f"正在抢购（第 {no} 批 · {session}）" if no else "正在抢购"
+    session = snap.get("batch_session")
+    if not session:
+        return "排队中（等待后续场次）"
+    size = snap.get("batch_size")
+    no = snap.get("batch_no") or 1
+    ahead = int(snap.get("queue_ahead") or 0)
+    in_batch = snap.get("in_batch_position") or 1
+    ready = snap.get("scheduled_for") or ""
+    parts = [f"第 {no} 批（{session} 场次）"]
+    if size:
+        parts.append(f"每批 {size} 张")
+    parts.append(f"你在本批第 {in_batch} 位")
+    if ahead > 0:
+        parts.append(f"前面还有 {ahead} 张")
+    if ready:
+        parts.append(f"预计 {ready[:16]} 开抢")
+    return "排队中：" + "，".join(parts)
+
+
+def _batch_fields(snap: dict | None) -> dict:
+    if not snap:
+        return {}
+    return {
+        "batch_no": snap.get("batch_no"),
+        "batch_size": snap.get("batch_size"),
+        "batch_session": snap.get("batch_session"),
+        "queue_position": snap.get("queue_position"),
+        "queue_ahead": snap.get("queue_ahead"),
+        "in_batch_position": snap.get("in_batch_position"),
+    }
 
 
 def _login_worker_bases() -> list[str]:
@@ -64,13 +144,16 @@ async def _forward_login(
 ) -> dict:
     base = _login_worker_base(card_key)
     url = f"{base}{settings.api_v1_prefix}{path}"
+    # 扫码等待本身可能要 100s+，但建连不能也等 150s：连接卡住时要尽快失败，
+    # 否则前端会一直转圈，还白占一个请求线程
+    timeout = httpx.Timeout(150.0, connect=10.0)
     try:
-        async with httpx.AsyncClient(timeout=150) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.request(method, url, json=payload)
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"登录 worker 不可用: {exc}",
+            detail=f"登录 worker 不可用: {public_error_text(str(exc))}",
         ) from exc
     if response.status_code >= 400:
         try:
@@ -175,7 +258,7 @@ async def _build_response(db: DbSession, card: CardKey) -> CardKeyInfoResponse:
             else None
         ),
         fail_reason=(
-            card.last_error
+            public_error_text(card.last_error)
             if card.order_status == "失败" and card.last_error
             else None
         ),
@@ -287,6 +370,9 @@ async def start_login(key: str, db: DbSession) -> LoginStartResponse:
         )
         return LoginStartResponse(**data)
 
+    # 必须先初始化：代理池/浏览器启动在下面任一环节抛异常时，except 分支
+    # 会引用 proxy_url；未赋值会产生 UnboundLocalError，把 503 变成 500。
+    proxy_url: str | None = None
     try:
         proxy_url = await proxy_pool.ensure_card_proxy(db, card)
         try:
@@ -341,7 +427,7 @@ async def start_login(key: str, db: DbSession) -> LoginStartResponse:
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"浏览器启动失败{hint}: {exc}",
+            detail=f"浏览器启动失败{hint}: {public_error_text(str(exc))}",
         ) from exc
 
     if session.status == "logged_in" and session.login_state:
@@ -410,6 +496,7 @@ async def start_login(key: str, db: DbSession) -> LoginStartResponse:
     "/{key}/login/status",
     response_model=LoginStatusResponse,
     summary="查询扫码登录状态",
+    dependencies=[Depends(rate_limit_key_status)],
 )
 async def login_status(key: str, db: DbSession) -> LoginStatusResponse:
     card = await _get_card(db, key)
@@ -609,6 +696,14 @@ async def start_purchase(key: str, db: DbSession) -> PurchaseStartResponse:
     if card.order_status == "失败":
         card.order_status = "待完成"
         card.last_error = None
+    # 没有场次时不要入队：not_before 为空的任务会被 worker 立刻领取，
+    # 在没有任何场次窗口的情况下直接打一轮 do-goods，只会烧掉限频额度。
+    if not card.session_time:
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前没有可抢购的场次，请稍后再试",
+        )
     card.purchase_started_at = utcnow()
     await db.commit()
     await db.refresh(card)
@@ -641,9 +736,24 @@ async def start_purchase(key: str, db: DbSession) -> PurchaseStartResponse:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"加入抢单队列失败: {exc}",
         ) from exc
+    # 入队后立刻排批：客户在响应里就能看到自己是第几批、哪一场、前面还有几张。
+    # 分批失败不能影响「已入队」这个事实，所以单独 try。
+    try:
+        await purchase_queue.assign_batches()
+    except Exception:  # noqa: BLE001
+        logger.warning("排队分批失败（入队已完成，下个 tick 会重排）", exc_info=True)
+    try:
+        snap = await purchase_queue.queue_snapshot(card.key)
+    except Exception:  # noqa: BLE001
+        logger.warning("读取排队快照失败", exc_info=True)
+        snap = None
+
     scheduled_for = purchase_queue.scheduled_at_text(job.not_before)
     message = job.message or "排队中"
-    if job.status == "queued" and scheduled_for:
+    batch_text = batch_message(snap)
+    if batch_text:
+        message = batch_text
+    elif job.status == "queued" and scheduled_for:
         message = f"已加入抢单队列，将在 {scheduled_for} 自动开抢"
     if rebound_note:
         message = f"{rebound_note}{card.session_time} 场次；{message}"
@@ -663,6 +773,7 @@ async def start_purchase(key: str, db: DbSession) -> PurchaseStartResponse:
         status=job.status,
         message=message,
         scheduled_for=scheduled_for,
+        **_batch_fields(snap),
     )
 
 
@@ -670,6 +781,7 @@ async def start_purchase(key: str, db: DbSession) -> PurchaseStartResponse:
     "/{key}/purchase/status",
     response_model=PurchaseStatusResponse,
     summary="查询抢购任务状态",
+    dependencies=[Depends(rate_limit_key_status)],
 )
 async def purchase_status(key: str, db: DbSession) -> PurchaseStatusResponse:
     card = await _get_card(db, key)
@@ -702,10 +814,24 @@ async def purchase_status(key: str, db: DbSession) -> PurchaseStatusResponse:
 
     status = job.status if job else (record.status if record else "idle")
     message = job.message if job else (record.message if record else "")
+
+    # 排队/执行中的任务附上分批信息：客户能直接看到「第几批、哪一场、前面还有几张」
+    snap = None
+    if status in {"queued", "running"}:
+        try:
+            snap = await purchase_queue.queue_snapshot(card.key)
+        except Exception:  # noqa: BLE001
+            logger.warning("读取排队快照失败", exc_info=True)
+        batch_text = batch_message(snap)
+        if batch_text:
+            message = batch_text
+
     scheduled_for = (
         purchase_queue.scheduled_at_text(record.not_before) if record else None
     )
-    if status == "queued" and scheduled_for:
+    if snap and snap.get("scheduled_for"):
+        scheduled_for = snap["scheduled_for"]
+    elif status == "queued" and scheduled_for:
         message = f"排队中，预计 {scheduled_for} 自动开抢"
     # 卡密是订单当前状态的权威来源；只有仍在活动中的任务才可提供
     # 尚未回写到卡密的临时订单字段，避免历史任务覆盖支付超时后的释放结果。
@@ -743,4 +869,5 @@ async def purchase_status(key: str, db: DbSession) -> PurchaseStatusResponse:
         ),
         scheduled_for=scheduled_for,
         logs=job.logs[-30:] if job else [],
+        **_batch_fields(snap),
     )

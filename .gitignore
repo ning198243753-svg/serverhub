@@ -31,3 +31,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# 审计补丁快照（由 git diff 生成，随提交失效，不入库）
+audit/optimizations.patch

@@ -143,6 +143,13 @@ async def create_context(
         user_agent=USER_AGENT,
         proxy={"server": proxy} if proxy else None,
     )
-    await context.add_init_script(HIDE_WEBDRIVER_JS)
-    await context.add_init_script(CSRF_HOOK_JS)
+    try:
+        await context.add_init_script(HIDE_WEBDRIVER_JS)
+        await context.add_init_script(CSRF_HOOK_JS)
+    except Exception:  # noqa: BLE001 - 注入失败不能让 context 泄漏在 driver 里
+        try:
+            await context.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     return context

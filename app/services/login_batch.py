@@ -36,6 +36,9 @@ class BatchCheckJob:
 
 _jobs: dict[str, BatchCheckJob] = {}
 _current: BatchCheckJob | None = None
+# 两个管理员同时点「批量检测」时，检查-创建之间没有 await 也可能被另一个请求
+# 插进来（await 点在 start_batch_check 内部），因此用锁串行化创建过程
+_start_lock = asyncio.Lock()
 
 # 历史批量检测任务只保留最近若干个，避免长期运行时内存增长
 MAX_HISTORY_JOBS = 5
@@ -49,31 +52,38 @@ def get_job(job_id: str | None = None) -> BatchCheckJob | None:
 
 async def start_batch_check() -> BatchCheckJob:
     global _current
-    if _current is not None and _current.status in {"queued", "running"}:
-        return _current
+    async with _start_lock:
+        if _current is not None and _current.status in {"queued", "running"}:
+            return _current
 
-    job = BatchCheckJob(job_id=uuid.uuid4().hex)
-    async with SessionLocal() as db:
-        job.total = (
-            await db.execute(
-                select(func.count())
-                .select_from(CardKey)
-                .where(CardKey.order_status == "待完成")
-            )
-        ).scalar_one()
-    _jobs[job.job_id] = job
-    _current = job
-    for old_id in list(_jobs)[: max(0, len(_jobs) - MAX_HISTORY_JOBS)]:
-        if _jobs[old_id].status not in {"queued", "running"}:
-            _jobs.pop(old_id, None)
-    await log_event(
-        "check",
-        "check_batch_start",
-        f"开始批量检测 {job.total} 张待完成卡密",
-        detail={"job_id": job.job_id, "total": job.total},
-    )
-    job.task = asyncio.create_task(_run(job))
-    return job
+        job = BatchCheckJob(job_id=uuid.uuid4().hex)
+        async with SessionLocal() as db:
+            job.total = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(CardKey)
+                    .where(CardKey.order_status == "待完成")
+                )
+            ).scalar_one()
+        _jobs[job.job_id] = job
+        _current = job
+        # 原来的写法只保留最后 5 个，但 `_current` 可能正好被淘汰掉，
+        # 导致前端轮询 `/batch/status` 查不到正在跑的任务。这里显式豁免。
+        for old_id in list(_jobs):
+            if len(_jobs) <= MAX_HISTORY_JOBS:
+                break
+            if old_id == job.job_id:
+                continue
+            if _jobs[old_id].status not in {"queued", "running"}:
+                _jobs.pop(old_id, None)
+        await log_event(
+            "check",
+            "check_batch_start",
+            f"开始批量检测 {job.total} 张待完成卡密",
+            detail={"job_id": job.job_id, "total": job.total},
+        )
+        job.task = asyncio.create_task(_run(job))
+        return job
 
 
 async def _run(job: BatchCheckJob) -> None:
@@ -178,7 +188,6 @@ async def shutdown() -> None:
         return
     if not _current.task.done():
         _current.task.cancel()
-        try:
-            await _current.task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
+        # gather(return_exceptions=True) 只吞掉「被取消的任务」的 CancelledError，
+        # 不会连调用方自己的取消信号一起吞掉（原来的 except 会把上层取消也吃掉）
+        await asyncio.gather(_current.task, return_exceptions=True)

@@ -6,12 +6,13 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import settings
 from app.core.timeutil import now_local
 from app.db.session import SessionLocal
 from app.models.card_key import CardKey, utcnow
+from app.models.purchase_job import PurchaseJob as PurchaseJobRecord
 from app.services import runtime_config
 from app.services.activity import current as current_activity
 from app.services.audit import log_event
@@ -66,16 +67,18 @@ MAX_FINISHED_JOBS = 50
 
 # 浏览器并发闸：HTTP 模式按 10 个账号领任务，但每个任务都可能回退浏览器，
 # 每个 Chromium context 约 860MB，不设闸门会 10 个同时拉起把容器 OOM 掉。
-_browser_gates: dict[int, asyncio.Semaphore] = {}
+# 值里带上 loop 引用：只用 id(loop) 当 key 时，旧 loop 被 GC 后 id 会被复用，
+# 于是取回一个绑定在已死 loop 上的 Semaphore（首次 await 就 RuntimeError）。
+_browser_gates: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = {}
 
 
 def _browser_gate() -> asyncio.Semaphore:
-    loop_id = id(asyncio.get_running_loop())
-    gate = _browser_gates.get(loop_id)
-    if gate is None:
-        limit = max(1, settings.purchase_browser_max_concurrency)
-        gate = asyncio.Semaphore(limit)
-        _browser_gates[loop_id] = gate
+    loop = asyncio.get_running_loop()
+    cached = _browser_gates.get(id(loop))
+    if cached is not None and cached[0] is loop:
+        return cached[1]
+    gate = asyncio.Semaphore(max(1, settings.purchase_browser_max_concurrency))
+    _browser_gates[id(loop)] = (loop, gate)
     return gate
 
 
@@ -95,6 +98,88 @@ def get_job(key: str) -> PurchaseJob | None:
 
 def has_running_jobs() -> bool:
     return any(job.status in {"queued", "running"} for job in _jobs.values())
+
+
+# ---------------------- 执行中心跳（跨进程 liveness） ----------------------
+#
+# 领取任务时 queue.claim() 会写第一次 heartbeat_at。之后如果执行进程活着，
+# 这里每 purchase_heartbeat_interval_seconds 秒续一次；进程崩了心跳就停，
+# 别的进程 recover_stale() 在 interval × factor 秒后就能回收任务，不必像
+# 以前那样只能等 started_at + 最坏耗时（默认 900s 起）才发现任务已死。
+
+
+def heartbeat_interval_seconds() -> float:
+    """心跳写入周期（秒）；与 queue.heartbeat_stale_seconds() 同一份配置。"""
+    return max(1.0, float(settings.purchase_heartbeat_interval_seconds))
+
+
+async def _write_heartbeat(job_id: int, lease_token: str | None) -> bool:
+    """写一次心跳；返回 False 表示这一行已经不再归本执行者所有。
+
+    条件里必须带 `status='running'` 与 `lease_token`：任务被 recover_stale
+    回收、或被别的 worker 重新领取之后，这条 UPDATE 影响 0 行 —— 既不会把
+    僵尸任务刷成「还活着」，也不会覆盖别人已经写下的终态。
+    """
+    conditions = [
+        PurchaseJobRecord.id == job_id,
+        PurchaseJobRecord.status == "running",
+    ]
+    if lease_token is not None:
+        conditions.append(PurchaseJobRecord.lease_token == lease_token)
+    async with SessionLocal() as db:
+        result = await db.execute(
+            update(PurchaseJobRecord)
+            .where(*conditions)
+            .values(heartbeat_at=utcnow())
+        )
+        await db.commit()
+    return (result.rowcount or 0) > 0
+
+
+async def _heartbeat_loop(job_id: int, lease_token: str | None) -> None:
+    """周期写心跳；单轮失败只记日志，绝不打断抢购本身。"""
+    interval = heartbeat_interval_seconds()
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            still_ours = await _write_heartbeat(job_id, lease_token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # SQLITE_BUSY / 库被锁 / 连接瞬断：心跳丢了最坏结果是本任务被
+            # 别的进程当僵尸回收（可重试），而让异常冒出去会直接毁掉正在
+            # 进行的抢购 —— 所以这里只降级记录，下一轮继续。
+            logger.debug("任务心跳写入失败 job=%s: %s", job_id, exc)
+            continue
+        if not still_ours:
+            # 已经写到终态或被回收：继续刷新没有意义，退出协程
+            logger.debug("任务心跳停止 job=%s：本行已不归本 worker", job_id)
+            return
+
+
+def _start_heartbeat(job_id: int, lease_token: str | None) -> asyncio.Task | None:
+    """起心跳协程；必须在 finally 里用 _stop_heartbeat 收掉，避免协程泄漏。"""
+    try:
+        return asyncio.create_task(
+            _heartbeat_loop(job_id, lease_token),
+            name=f"purchase-heartbeat-{job_id}",
+        )
+    except RuntimeError:  # 没有运行中的事件循环（保护性分支）
+        logger.debug("无法启动任务心跳 job=%s：没有运行中的事件循环", job_id)
+        return None
+
+
+async def _stop_heartbeat(task: asyncio.Task | None) -> None:
+    """取消并等待心跳协程结束；本身被取消时也不把取消抛给调用方。"""
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - 收尾阶段尽力而为
+        logger.debug("停止任务心跳时异常: %s", exc)
 
 
 async def execute_db_job(record) -> None:
@@ -132,6 +217,10 @@ async def execute_db_job(record) -> None:
         },
     )
 
+    # 心跳覆盖「真正开始执行 → 写下终态」的整个区间：中间可能有长达
+    # purchase_prepare_seconds 的等待，没有心跳时别的进程无法区分「在等
+    # 开抢」和「进程已经崩了」。
+    heartbeat = _start_heartbeat(record.id, record.lease_token)
     try:
         if not storage_state:
             job.status = "failed"
@@ -146,6 +235,9 @@ async def execute_db_job(record) -> None:
             csrf_token=csrf_token,
         )
     finally:
+        # 先停心跳再落终态：否则终态写完之后心跳仍可能多打一次，
+        # 与 finish() 的 UPDATE 争同一行的写锁（SQLite 下就是无谓的 BUSY）。
+        await _stop_heartbeat(heartbeat)
         await purchase_queue.finish(
             record.id,
             job.status,
@@ -865,17 +957,68 @@ async def _execute(
     # 没有闸门就会 10 个同时拉起把容器 OOM 掉。这里按浏览器并发上限排队。
     browser_gate = _browser_gate()
     gate_acquired = False
-    await browser_gate.acquire()
-    gate_acquired = True
+    gate_timeout = max(
+        5.0, float(max(0, settings.purchase_late_start_grace_seconds)) + 60.0
+    )
+    try:
+        await asyncio.wait_for(browser_gate.acquire(), timeout=gate_timeout)
+        gate_acquired = True
+    except TimeoutError:
+        # 原来这里是无限等待：闸被占满时任务永远停在 running，worker 并发槽位被
+        # 占死，还会被 recover_stale 当成卡死回收 → 同一卡密被再执行一遍。
+        # 等不到槽位就没有意义了，到点明确放弃（与「并发已满」路径同文案风格）。
+        job.status = "failed"
+        job.order_status = "失败"
+        job.message = (
+            f"排队等待浏览器并发槽位超过 {int(gate_timeout)} 秒，本场次已放弃"
+            f"（当前同时抢购上限 {settings.purchase_browser_max_concurrency} 个账号）"
+        )
+        await job.log(job.message)
+        await _persist(
+            job.key,
+            order_status="失败",
+            last_error=job.message,
+            key_status="已使用",
+        )
+        await log_event(
+            "purchase",
+            "purchase_late_skip",
+            f"浏览器并发槽位排队超时，已放弃本场：{job.key}",
+            key=job.key,
+            level="warning",
+            detail={"gate_timeout_seconds": int(gate_timeout)},
+        )
+        notify_later("purchase_fail", f"抢单未开始 {job.key}", job.message)
+        return
     try:
         # 抢到闸后复核是否已迟到：闸只有 2 个，多个账号同时回退浏览器时，
         # 后面的任务会被排队推到 T+7 / T+17…，此时再打满 10 秒纯属浪费，
         # 还会长期占住 worker 并发槽位把其它账号一起拖晚。
-        late_by = (now_local() - target_dt).total_seconds()
+        # 时间基准必须带业务时钟偏移，与文件其它判定保持一致。
+        late_by = (
+            now_local() + timedelta(milliseconds=offset_ms) - target_dt
+        ).total_seconds()
         if late_by > max(0, settings.purchase_late_start_grace_seconds):
             job.status = "failed"
-            job.message = f"排队等待浏览器并发槽位，已错过开抢 {late_by:.0f}s"
+            job.order_status = "失败"
+            job.message = f"排队等待浏览器并发槽位，已错过开抢 {late_by:.0f}s，本场次已放弃"
             await job.log(job.message)
+            # 与「并发已满，错过开抢」路径一致：卡密必须落「失败」并释放占位，
+            # 否则前端看到任务失败、卡密却停在「待完成 + 占位」，15 分钟内无法重排。
+            await _persist(
+                job.key,
+                order_status="失败",
+                last_error=job.message,
+                key_status="已使用",
+            )
+            await log_event(
+                "purchase",
+                "purchase_late_skip",
+                f"并发槽位排队导致迟到，已放弃本场：{job.key}",
+                key=job.key,
+                level="warning",
+                detail={"late_by_seconds": int(late_by)},
+            )
             return
         await job.log("启动浏览器并恢复登录态")
         try:
@@ -1114,3 +1257,5 @@ async def _execute(
 
 async def shutdown() -> None:
     _jobs.clear()
+    # 闸按 loop 缓存，进程内重建 loop 时不清会滞留旧 loop 引用
+    _browser_gates.clear()

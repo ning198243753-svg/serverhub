@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
@@ -12,12 +13,24 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+# 配置文件含全部节点凭据（uuid/password/obfs-password），落盘必须 0600；
+# 目录 0700 防止同机其他用户列出/复制。
+_CONFIG_FILE_MODE = 0o600
+_DATA_DIR_MODE = 0o700
+_MAX_LOG_BYTES = 20 * 1024 * 1024
+# 只接受解析器产出的协议类型：DB 里的 config_json 若被篡改成
+# {"type": "direct"} 之类的条目，绝不能进 sing-box 配置。
+_ALLOWED_OUTBOUND_TYPES = {"anytls", "hysteria2", "tuic", "vmess"}
+# 用 fullmatch + \Z：Python 正则的 `$` 会放过尾随换行（"n1\n" 会被当成合法 tag）
+_TAG_RE = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
 
 
 @dataclass
@@ -98,7 +111,56 @@ class SingBoxManager:
             for slot in sorted(self._slots.values(), key=lambda s: s.index)
         ]
 
+    @staticmethod
+    def _node_outbound(node) -> dict | None:
+        """从 DB 行的 config_json 取回 outbound 并做结构校验。
+
+        订阅内容不可信，DB 内容也可能被历史脏数据/人工改库污染：
+        这里拒绝非 dict、拒绝非白名单协议类型、拒绝空 server/port，
+        非法节点直接跳过（整池可用性优先于「每个节点都上」）。
+        """
+        try:
+            outbound = json.loads(node.config_json or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(outbound, dict):
+            return None
+        if outbound.get("type") not in _ALLOWED_OUTBOUND_TYPES:
+            return None
+        server = outbound.get("server")
+        if not isinstance(server, str) or not server:
+            return None
+        port = outbound.get("server_port")
+        if not isinstance(port, int) or not 0 < port < 65536:
+            return None
+        tag = outbound.get("tag") or getattr(node, "tag", "")
+        if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
+            return None
+        outbound["tag"] = tag
+        return outbound
+
+    def _valid_nodes(self, nodes: list) -> list:
+        """过滤出可以安全写进 sing-box 配置的节点，并按 tag 去重。"""
+        valid: list = []
+        seen: set[str] = set()
+        for node in nodes:
+            tag = getattr(node, "tag", None)
+            if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
+                logger.warning("跳过非法节点 tag: %r", tag)
+                continue
+            if tag in seen:
+                continue
+            if self._node_outbound(node) is None:
+                logger.warning("跳过配置非法的节点: %s", tag)
+                continue
+            seen.add(tag)
+            valid.append(node)
+        return valid
+
     def _build_config(self, nodes: list) -> dict:
+        nodes = self._valid_nodes(nodes)
+        if not nodes:
+            raise RuntimeError("没有可写入配置的合法节点")
         slot_count = min(settings.proxy_max_slots, max(1, len(nodes)))
         node_tags = [node.tag for node in nodes]
 
@@ -122,8 +184,9 @@ class SingBoxManager:
 
         outbounds: list[dict] = []
         for node in nodes:
-            outbound = json.loads(node.config_json)
-            outbound["tag"] = node.tag
+            outbound = self._node_outbound(node)
+            if outbound is None:  # 理论上不会发生（已过滤），防御性跳过
+                continue
             outbounds.append(outbound)
 
         for index in range(slot_count):
@@ -245,29 +308,103 @@ class SingBoxManager:
             pass
         return killed
 
+    async def _kill_orphan_async(self) -> int:
+        """线程化包装：``/proc`` 扫描 + 等待退出是同步阻塞操作。
+
+        直接在事件循环里跑会卡住所有槽位探测/HTTP 请求（见 findings-C.md H-06）。
+        """
+        return await asyncio.to_thread(self._kill_orphan_singbox)
+
+    def _write_config(self, config: dict) -> Path:
+        """原子写配置：临时文件 0600 → fsync → ``os.replace``。
+
+        1. 权限：配置含全部节点 uuid/password，必须 0600（findings-C.md C-02）；
+        2. 原子：非原子写入中途崩溃会毁掉上一份可用配置。
+        """
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.data_dir, _DATA_DIR_MODE)
+        except OSError:
+            logger.warning("无法设置 %s 权限为 0700", self.data_dir)
+        config_path = self.config_path
+        tmp_path = config_path.with_suffix(".json.tmp")
+        payload = json.dumps(config, ensure_ascii=False, indent=2)
+        fd = os.open(
+            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _CONFIG_FILE_MODE
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, config_path)
+        try:
+            os.chmod(config_path, _CONFIG_FILE_MODE)
+        except OSError:
+            pass
+        return config_path
+
+    def _open_log(self):
+        """轮转一次超大日志，再以追加模式打开（长期运行不留无限增长文件）。"""
+        log_path = self.data_dir / "sing-box.log"
+        try:
+            if log_path.exists() and log_path.stat().st_size > _MAX_LOG_BYTES:
+                os.replace(log_path, log_path.with_suffix(".log.1"))
+        except OSError:
+            pass
+        return open(log_path, "ab")
+
+    def _close_log(self) -> None:
+        handle = self._log_file
+        self._log_file = None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _validate_ports(self) -> None:
+        """启动前校验端口范围/冲突：配置错误应在这里报清楚，而不是等 sing-box 退出。"""
+        ports = [
+            settings.proxy_clash_port,
+            self.test_port,
+            *[
+                settings.proxy_slot_base_port + index
+                for index in range(settings.proxy_max_slots)
+            ],
+        ]
+        for port in ports:
+            if not 0 < port < 65536:
+                raise RuntimeError(f"代理端口配置非法: {port}")
+        if len(set(ports)) != len(ports):
+            raise RuntimeError(f"代理端口配置重复: {ports}")
+
     async def start(self, nodes: list) -> None:
+        nodes = self._valid_nodes(nodes)
         if not nodes:
             raise RuntimeError("没有可用代理节点")
         if not self.available:
             raise RuntimeError(f"未找到 sing-box: {self.binary}")
+        self._validate_ports()
 
         async with self._lock:
             await self._stop_unlocked()
             if not await self._wait_ports_free():
-                if self._kill_orphan_singbox() > 0:
+                if await self._kill_orphan_async() > 0:
                     await asyncio.sleep(1.0)
                 if not await self._wait_ports_free():
                     raise RuntimeError(
                         "代理端口被占用，请检查是否有残留 sing-box 进程"
                     )
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            config_path = self.config_path
-            config_path.write_text(
-                json.dumps(self._build_config(nodes), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            config_path = self._write_config(self._build_config(nodes))
 
-            self._log_file = open(self.data_dir / "sing-box.log", "ab")
+            self._log_file = self._open_log()
             kwargs = {}
             if sys.platform.startswith("win"):
                 kwargs["creationflags"] = getattr(
@@ -284,6 +421,8 @@ class SingBoxManager:
                     **kwargs,
                 )
             except OSError as exc:
+                # 漏 fd 修复：spawn 失败时 _stop_unlocked 不会被走到
+                self._close_log()
                 self.last_error = (
                     f"sing-box 启动失败: {exc.strerror or type(exc).__name__}"
                 )
@@ -306,10 +445,18 @@ class SingBoxManager:
                 )
                 for index in range(slot_count)
             }
-            for slot in self._slots.values():
-                if slot.node_tag:
-                    await self._switch(slot.selector, slot.node_tag)
+            # 初始化 selector 失败必须把进程收掉，否则留下「进程在跑但 start 抛异常」
+            # 的半状态（findings-C.md H-03）。
+            try:
+                for slot in self._slots.values():
+                    if slot.node_tag:
+                        await self._switch(slot.selector, slot.node_tag)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"sing-box 初始化槽位失败: {exc}"
+                await self._stop_unlocked()
+                raise RuntimeError(self.last_error) from exc
             logger.info("sing-box 已启动，槽位 %s 个", slot_count)
+
 
     def _ports_available(self) -> bool:
         """检查槽位端口能否绑定。
@@ -362,31 +509,60 @@ class SingBoxManager:
         self.last_error = "sing-box Clash API 未就绪"
         return False
 
-    async def _switch(self, selector: str, node_tag: str) -> None:
+    async def _switch(self, selector: str, node_tag: str, attempts: int = 2) -> None:
+        """切换 selector，Clash API 抖动时重试一次。
+
+        URL 里的 selector 是内部常量（``slot-N-out`` / ``proxy-test-out``），
+        node_tag 来自解析器（``n<10 hex>`` 白名单），不含用户可控路径片段。
+        """
         url = (
             f"http://127.0.0.1:{settings.proxy_clash_port}"
-            f"/proxies/{selector}"
+            f"/proxies/{quote(selector, safe='')}"
         )
-        async with httpx.AsyncClient(timeout=3) as client:
-            response = await client.put(url, json={"name": node_tag})
-            response.raise_for_status()
+        last_exc: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                async with httpx.AsyncClient(timeout=3) as client:
+                    response = await client.put(url, json={"name": node_tag})
+                    response.raise_for_status()
+                return
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.15)
+        raise RuntimeError(
+            f"切换出口失败({selector}→{node_tag}): {type(last_exc).__name__}"
+        )
 
-    async def switch_slot(self, slot_index: int, node) -> None:
+    async def switch_slot(self, slot_index: int, node) -> bool:
+        """切换槽位出口；槽位不存在返回 False（调用方必须据此决定是否写库）。"""
         slot = self._slots.get(slot_index)
         if slot is None:
-            return
-        await self._switch(slot.selector, node.tag)
+            logger.warning("切换槽位失败：slot %s 不在当前槽位表中", slot_index)
+            return False
+        try:
+            await self._switch(slot.selector, node.tag)
+        except Exception as exc:  # noqa: BLE001 - 单槽失败不该炸掉调用方
+            logger.warning("槽位 %s 切换出口失败: %s", slot_index, exc)
+            return False
         slot.node_id = node.id
         slot.node_tag = node.tag
         slot.node_name = node.name
+        return True
 
     async def test_node(self, node_tag: str, timeout: float | None = None) -> dict:
         """通过测试槽位实际请求腾讯接口。
 
         sing-box 刚启动时首个连接要建 DNS + TLS 握手，冷启动很容易超过单次超时，
         因此传输层异常会重试一次（HTTP 非 200 属于节点真实不可用，不重试）。
+
+        selector 切换失败不再向外抛：体检循环里一个坏 tag 不该中断整轮刷新
+        （findings-C.md H-04）。
         """
-        await self._switch("proxy-test-out", node_tag)
+        try:
+            await self._switch("proxy-test-out", node_tag)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "latency_ms": None, "error": f"switch_failed:{type(exc).__name__}"}
         proxy = f"http://127.0.0.1:{self.test_port}"
         timeout = timeout or settings.proxy_check_timeout
         last_error = "未知错误"
@@ -418,6 +594,7 @@ class SingBoxManager:
                     await asyncio.sleep(1.0)
                     continue
         return {"ok": False, "latency_ms": None, "error": last_error}
+
 
     async def slot_alive(self, slot_index: int, timeout: float | None = None) -> bool:
         """校验某个业务槽位当前是否还能出网（走它自己的端口）。
@@ -463,20 +640,21 @@ class SingBoxManager:
             return {}
         try:
             async with httpx.AsyncClient(
-                timeout=6, proxy=slot.proxy_url
+                timeout=5, proxy=slot.proxy_url
             ) as client:
                 response = await client.get(
                     "http://ip-api.com/json/",
                     params={"fields": "status,country,city,query"},
                 )
-            data = response.json()
-            if data.get("status") == "success":
+                response.raise_for_status()
+                data = response.json()
+            if isinstance(data, dict) and data.get("status") == "success":
                 slot.exit_ip = data.get("query")
                 return {
                     "exit_ip": data.get("query"),
                     "country": data.get("country"),
                 }
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 出口信息只是展示字段
             pass
         return {}
 
@@ -486,19 +664,31 @@ class SingBoxManager:
 
     async def _stop_unlocked(self) -> None:
         process = self._process
-        self._process = None
         self._slots = {}
-        if process is not None and process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5)
-            except TimeoutError:
-                process.kill()
-                await process.wait()
-        self._kill_orphan_singbox()
-        if self._log_file is not None:
-            self._log_file.close()
-            self._log_file = None
+        try:
+            if process is not None and process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except TimeoutError:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+                except ProcessLookupError:
+                    pass
+        finally:
+            # 置空放在 wait 之后：过早置空会让 running 提前变 False，
+            # 看门狗/needs_refresh 会在子进程还没退出的几百毫秒内误判「sing-box 没了」
+            # 并触发一轮恢复（findings-C.md M-09）。
+            self._process = None
+        # /proc 扫描是同步阻塞操作，放线程里跑，避免卡住事件循环（H-06）
+        await self._kill_orphan_async()
+        self._close_log()
 
     def status(self) -> dict:
         return {

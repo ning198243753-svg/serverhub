@@ -77,6 +77,16 @@ class AdminKeyItem(BaseModel):
     order_created_at: LocalDatetime | None = None
     order_paid_at: LocalDatetime | None = None
     last_error: str | None = None
+    # ---- 排队批次（F 期增量：全部带默认值，旧前端忽略即可）----
+    # 该卡密当前排队任务被排进的场次与批次号（"YYYY-MM-DD HH:MM" 本地语义）
+    batch_no: int | None = Field(default=None, description="本场次内的批次号")
+    batch_session: str | None = Field(default=None, description="被排进的场次")
+    heartbeat_at: str | None = Field(
+        default=None, description="执行心跳（本地时间 ISO）"
+    )
+    queue_position: int | None = Field(
+        default=None, description="在整个排队队列中的位次（1 起）"
+    )
     created_at: LocalDatetime
     updated_at: LocalDatetime | None = None
 
@@ -177,6 +187,41 @@ class AdminLogListResponse(BaseModel):
     page: int
     page_size: int
     items: list[AdminLogItem]
+
+
+class AdminQueueCard(BaseModel):
+    """批次总览里的一张卡密。"""
+
+    key: str
+    job_id: int
+    region: str | None = None
+    status: str = "queued"
+
+
+class AdminQueueBatch(BaseModel):
+    """一个场次里的一个批次（默认每批 = purchase_batch_size 张）。"""
+
+    batch_no: int = 1
+    count: int = 0
+    cards: list[AdminQueueCard] = Field(default_factory=list)
+    ready_at: str | None = Field(
+        default=None, description="该批允许开抢的本地时间（YYYY-MM-DD HH:MM:SS）"
+    )
+
+
+class AdminQueueSession(BaseModel):
+    session: str
+    batches: list[AdminQueueBatch] = Field(default_factory=list)
+
+
+class AdminQueueBatchesResponse(BaseModel):
+    """「场次 → 批次 → 卡密」总览（只读，运维视角）。"""
+
+    batch_size: int
+    capacity_per_session: int
+    sessions: list[AdminQueueSession] = Field(default_factory=list)
+    # 还没有分批信息的排队任务（升级前的老任务 / 名额不足等后续场次的）
+    unassigned: list[AdminQueueCard] = Field(default_factory=list)
 
 
 class AdminStatsResponse(BaseModel):

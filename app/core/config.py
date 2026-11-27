@@ -16,15 +16,20 @@ class Settings(BaseSettings):
 
     app_name: str = "server-purchase"
     app_env: str = "dev"
-    debug: bool = True
+    # 默认关闭：FastAPI 的 debug=True 会把异常堆栈直接回给请求方。
+    # 本地开发用 .env 显式打开 DEBUG=true，比「忘配就泄露堆栈」安全。
+    debug: bool = False
     api_v1_prefix: str = "/api/v1"
     # 业务时区：场次、排队时间都按该时区解析，部署到 UTC 机器也不会错位
     app_timezone: str = "Asia/Shanghai"
 
-    # 管理后台口令；为空表示不启用鉴权（仅限本机开发）
+    # 管理后台口令；为空表示不启用鉴权（仅 dev 环境放行，见 api/deps.py）
     admin_token: str = ""
     # 公共接口限速（每 IP 每分钟请求数），0 表示关闭
     public_rate_limit_per_minute: int = 120
+    # OpenAPI 文档（/docs、/redoc、/openapi.json）。
+    # dev 环境总是开启；生产默认关闭，避免把全部接口与参数结构对外公开。
+    enable_docs: bool = False
 
     # 登录态静态加密（Fernet key，可用 python -c "..." 生成）；为空则明文并告警
     login_state_key: str = ""
@@ -179,6 +184,25 @@ class Settings(BaseSettings):
     # 同时抢购的账号数上限（HTTP 通道可开大，纯接口几乎不吃内存）
     # 每场最多同时执行的账号数；调度器按 session_time 统计并顺延超出名额的账号
     purchase_max_concurrency: int = 10
+
+    # ---- 排队分批：每场次只抢排好队的 N 张 ----
+    # 每个场次最多执行多少张卡密（同批次）。超出部分按入队顺序顺延到下一场，
+    # 前端可看到自己在「哪一场、第几批、本批第几位、前面还有几张」。
+    purchase_batch_size: int = 5
+    # 同一场次内分几波执行（默认 1 波；>1 时第 k 波按 wave_gap 错峰）
+    purchase_batches_per_session: int = 1
+    # 同一场次内相邻两波的间隔（秒）；仅 batches_per_session > 1 时生效，
+    # 必须小于 purchase_window_seconds，否则后面几波会落在窗口外。
+    purchase_batch_wave_gap_seconds: int = 60
+    # 分批时向前看多少个场次：排不上的卡密保持「排队中」，等后续场次释放
+    purchase_queue_sessions_ahead: int = 24
+
+    # ---- 任务心跳：跨进程判定「任务是否还活着」----
+    # 执行中的任务每隔该秒数写一次 heartbeat_at；超过 stale 倍数没心跳
+    # 才允许被其它进程回收，避免把仍在跑的任务当僵尸重复执行（重复下单）。
+    purchase_heartbeat_interval_seconds: float = 15.0
+    # 心跳失效判定 = interval × 该倍数
+    purchase_heartbeat_stale_factor: int = 8
     # 浏览器通道每账号一个隔离 context。
     # 10 个活动页 context 实测峰值约 6.0GiB，机器可用内存约 6.2GiB，
     # 会进入 swap；按用户要求设为 10，但 worker 会严格限制每场最多 10 个账号。
@@ -198,6 +222,9 @@ class Settings(BaseSettings):
     # 日志：按天滚动文件，保留 N 天
     log_dir: str = "logs"
     log_retention_days: int = 14
+    # 数据库操作日志保留天数（0 表示不清理）。operation_logs 没有保留策略时
+    # 会随运行时间无限增长，抢购高峰期每条任务都写日志，增长很快。
+    operation_log_retention_days: int = 30
 
     # 活动配置（可从 JSON 覆盖，便于活动切换）
     activity_config_path: str = "data/activity.json"
@@ -208,8 +235,9 @@ class Settings(BaseSettings):
     # 前端构建产物目录；存在时由后端直接托管 UI（单端口部署）
     front_dist_dir: str = "front_dist"
 
-    # 空库时是否预置演示卡密（生产环境用 SEED_DEMO_KEYS=false 关闭）
-    seed_demo_keys: bool = True
+    # 空库时是否预置演示卡密。默认关闭：演示卡密是固定可猜的 key
+    # （KM-2025-UN01-0001 …），在生产库里等于几张谁都能用的通行证。
+    seed_demo_keys: bool = False
 
     # 通知（企业微信/钉钉/通用 webhook），为空则关闭
     notify_webhook_url: str = ""
@@ -268,6 +296,57 @@ class Settings(BaseSettings):
     @property
     def is_dev(self) -> bool:
         return self.app_env.lower() in {"dev", "development", "local"}
+
+    def runtime_warnings(self) -> list[str]:
+        """启动时检查「配置之间」的一致性。
+
+        这些组合配错不会报错，只会让任务注定失败，实战里很难发现：
+        - `window < late_grace`：排队任务被误判「场次已结束」
+        - `lead < prepare`：还没到准备时间就已经允许领取
+        - 每场容量 > 执行并发：后面的卡密永远等不到名额
+        - 波次间隔 × 波数 ≥ 窗口：第 2 波起落在抢购窗口外
+        """
+        problems: list[str] = []
+
+        if self.purchase_window_seconds < self.purchase_late_start_grace_seconds:
+            problems.append(
+                f"PURCHASE_WINDOW_SECONDS({self.purchase_window_seconds}) "
+                f"< PURCHASE_LATE_START_GRACE_SECONDS"
+                f"({self.purchase_late_start_grace_seconds})："
+                "排队任务会被误判「场次已结束」"
+            )
+        if self.purchase_start_lead_seconds < self.purchase_prepare_seconds:
+            problems.append(
+                f"PURCHASE_START_LEAD_SECONDS({self.purchase_start_lead_seconds}) "
+                f"< PURCHASE_PREPARE_SECONDS({self.purchase_prepare_seconds})："
+                "任务会被提前领取、空等浏览器启动"
+            )
+
+        capacity = max(1, self.purchase_batch_size) * max(
+            1, self.purchase_batches_per_session
+        )
+        if capacity > max(1, self.purchase_max_concurrency):
+            problems.append(
+                f"每场容量({capacity} = batch_size × batches_per_session) "
+                f"> PURCHASE_MAX_CONCURRENCY({self.purchase_max_concurrency})："
+                "同一场次里靠后的卡密抢不到执行名额"
+            )
+        if self.purchase_batches_per_session > 1:
+            span = max(0, self.purchase_batch_wave_gap_seconds) * (
+                self.purchase_batches_per_session - 1
+            )
+            if span >= self.purchase_window_seconds:
+                problems.append(
+                    f"波次间隔×波数({span}s) ≥ PURCHASE_WINDOW_SECONDS"
+                    f"({self.purchase_window_seconds}s)：第 2 波起落在抢购窗口外"
+                )
+        if self.purchase_queue_batch_size_invalid():
+            problems.append("PURCHASE_BATCH_SIZE 必须 ≥ 1")
+
+        return problems
+
+    def purchase_queue_batch_size_invalid(self) -> bool:
+        return self.purchase_batch_size < 1
 
 
 @lru_cache

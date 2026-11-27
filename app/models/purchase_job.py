@@ -30,6 +30,18 @@ class PurchaseJob(Base):
         DateTime, nullable=True, index=True
     )
 
+    # ---- 排队分批（每场只抢排好队的 N 张）----
+    # 该任务被排进的场次（"YYYY-MM-DD HH:MM"，本地时间语义，与 card_keys.session_time 同格式）
+    batch_session: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True
+    )
+    # 该场次内的批次号（1 起）；同一批之间用 not_before 错峰
+    batch_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 执行中心跳（UTC）；跨进程判定「任务是否还活着」的唯一依据
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, index=True
+    )
+
     message: Mapped[str] = mapped_column(Text, default="排队中", nullable=False)
     order_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     order_no: Mapped[str | None] = mapped_column(String(64), nullable=True)

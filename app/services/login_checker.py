@@ -30,11 +30,19 @@ logger = logging.getLogger(__name__)
 _running: set[int] = set()
 _tasks: set[asyncio.Task] = set()
 _locks: dict[int, asyncio.Lock] = {}
+# 卡 id 只增不减，长期运行下 _locks 会随历史卡密数量单调增长；
+# 超过阈值时回收「未持锁」的条目（未持锁即无人等待，回收不会破坏互斥）。
+_LOCK_PRUNE_THRESHOLD = 1024
 
 
 def _card_lock(card_id: int) -> asyncio.Lock:
     lock = _locks.get(card_id)
     if lock is None:
+        if len(_locks) >= _LOCK_PRUNE_THRESHOLD:
+            for stale_id in [
+                key for key, item in _locks.items() if not item.locked()
+            ]:
+                _locks.pop(stale_id, None)
         lock = asyncio.Lock()
         _locks[card_id] = lock
     return lock
@@ -266,10 +274,9 @@ class LoginStateChecker:
     async def stop(self) -> None:
         if self._task is not None:
             self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+            # gather(return_exceptions=True) 只收掉被取消任务自己的 CancelledError，
+            # 不会把调用方的取消信号一起吞掉（原来的 except 会）
+            await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
         for task in list(_tasks):
             task.cancel()

@@ -127,28 +127,37 @@ async def start_login(
 
     await _acquire_slot()
 
-    async with _lock:
-        current = _sessions.get(key)
-        if (
-            current
-            and current.status in {"starting", "waiting_qr", "logged_in"}
-            and not current.expired
-        ):
-            _get_semaphore().release()
-            return current
+    # 名额已经拿到：从这里到把 session 交给下面的 try 之前，任何异常都必须
+    # 把名额还回去，否则 INVALID 一次就永久少一个登录并发位（泄漏到重启为止）。
+    slot_handed_over = False
+    try:
+        async with _lock:
+            current = _sessions.get(key)
+            if (
+                current
+                and current.status in {"starting", "waiting_qr", "logged_in"}
+                and not current.expired
+            ):
+                _get_semaphore().release()
+                return current
 
-        client = TencentClient(
-            parse_storage_state(storage_state_raw),
-            proxy=proxy,
-            csrf_token=csrf_token,
-        )
-        session = LoginSession(
-            key=key,
-            client=client,
-            csrf_token=csrf_token,
-            slot_acquired=True,
-        )
-        _sessions[key] = session
+            client = TencentClient(
+                parse_storage_state(storage_state_raw),
+                proxy=proxy,
+                csrf_token=csrf_token,
+            )
+            session = LoginSession(
+                key=key,
+                client=client,
+                csrf_token=csrf_token,
+                slot_acquired=True,
+            )
+            slot_handed_over = True
+            _sessions[key] = session
+    except BaseException:
+        if not slot_handed_over:
+            _get_semaphore().release()
+        raise
 
     try:
         await client.start()
@@ -234,8 +243,16 @@ async def _poll_login(session: LoginSession) -> None:
         session.status = "expired"
         logger.info("扫码登录会话被取消: %s", session.key)
     finally:
-        await session.client.close()
-        _release_slot(session)
+        # close() 自己也可能抛（浏览器已崩）。这里必须吞掉并记日志：
+        # 从 finally 里往外抛会盖掉真正的失败原因，还会让名额永远还不上。
+        try:
+            await session.client.close()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "关闭登录上下文失败（不影响名额归还）: %s", session.key, exc_info=True
+            )
+        finally:
+            _release_slot(session)
 
 
 async def stop_login(key: str) -> None:
@@ -245,12 +262,13 @@ async def stop_login(key: str) -> None:
         return
     if session.task is not None:
         session.task.cancel()
-        try:
-            await session.task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
-    await session.client.close()
-    _release_slot(session)
+        # 只吞掉「被取消的任务」自己抛的 CancelledError；用 gather 可以避免
+        # 把调用方（如 shutdown）自身的取消信号一起吞掉
+        await asyncio.gather(session.task, return_exceptions=True)
+    try:
+        await session.client.close()
+    finally:
+        _release_slot(session)
 
 
 async def shutdown() -> None:

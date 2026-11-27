@@ -4,6 +4,10 @@ cryptography==50.0.2
 fastapi==0.162.0
 httpx==0.28.1
 playwright==1.64.1
+# qr.py 用 qrcode 的 PNG 渲染（make_image → qrcode.image.pil），
+# 缺 Pillow 时 qrcode 不会报导入错，而是到生成二维码那一刻才 ModuleNotFoundError，
+# 表现是「所有卡密查询 500」。这里显式声明，run.sh / 文档的安装步骤才算完整。
+Pillow==13.0.0
 pydantic==2.14.2
 pydantic-settings==2.15.0
 python-dotenv==1.2.4

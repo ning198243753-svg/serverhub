@@ -30,6 +30,10 @@ from app.services.browser_pool import pool as browser_pool  # noqa: E402
 from app.services.proxy.pool import pool as proxy_pool  # noqa: E402
 from app.services.scheduler import scheduler  # noqa: E402
 from app.services.secretbox import encryption_enabled  # noqa: E402
+from app.services.tencent import (  # noqa: E402
+    aclose_fanout_clients,
+    aclose_shared_clients,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +52,18 @@ async def lifespan(app: FastAPI):
         logger.warning(
             "未配置 LOGIN_STATE_KEY，login_state（账号 Cookie）将以明文写入数据库"
         )
+    # 配置之间的一致性：这些组合配错不会抛异常，只会让任务注定失败
+    for problem in settings.runtime_warnings():
+        logger.error("配置不一致：%s", problem)
     if not settings.admin_token:
-        logger.warning("未配置 ADMIN_TOKEN，管理后台接口当前无鉴权")
+        if settings.is_dev:
+            logger.warning("未配置 ADMIN_TOKEN，管理后台接口当前无鉴权（dev 环境放行）")
+        else:
+            logger.error(
+                "未配置 ADMIN_TOKEN，但 app_env=%s：管理接口将全部返回 503。"
+                "请在 .env 里设置 ADMIN_TOKEN",
+                settings.app_env,
+            )
     await init_db()
     await log_event(
         "system",
@@ -75,19 +89,26 @@ async def lifespan(app: FastAPI):
     await login_manager.shutdown()
     await purchase_manager.shutdown()
     await browser_pool.shutdown()
+    # 常驻 httpx 连接池（上游单发接口 / 齐射出口）不显式关闭会在事件循环结束时
+    # 刷一堆「Unclosed client session」告警，也可能拖住 uvloop 的退出
+    await aclose_shared_clients()
+    await aclose_fanout_clients()
     await engine.dispose()
     logger.info("Shutdown complete")
 
 
 def create_app() -> FastAPI:
+    docs_enabled = settings.is_dev or settings.enable_docs
     app = FastAPI(
         title=settings.app_name,
         version=__version__,
         debug=settings.debug,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        # 生产默认不暴露 OpenAPI：/docs 会把全部管理接口、参数结构、示例一次性公开，
+        # 对公网暴露的服务等于顺手送了一份接口清单（含 proxy/key 管理的入参）
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     app.add_middleware(

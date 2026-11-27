@@ -7,6 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import case, func, or_, select, update
@@ -23,9 +24,47 @@ from app.services.proxy.parser import parse_subscription
 
 logger = logging.getLogger(__name__)
 
+# 订阅体上限：订阅是不可信输入，httpx 默认会把整个 body 读进内存。
+_MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024
+# 拉订阅的总时长预算：慢速滴流不能把 refresh 拖成十几分钟（期间一直占着管理租约）。
+_FETCH_TOTAL_BUDGET = 90.0
+# 代理管理租约 TTL：必须覆盖一轮完整 refresh（拉取 + 启动 + 30 个候选体检 + 修复），
+# 60s 会让第二个 worker 中途夺权并并发刷新（findings-C.md C-05）。
+_MANAGER_LEASE_TTL = 900
+# 体检循环里每 N 个节点提交一次，避免长事务占死数据库连接。
+_HEALTH_COMMIT_EVERY = 5
+
 # 槽位延迟短缓存：slot_index -> (latency_ms | None, 记录时的 monotonic)
 # 多账号同时开抢时，同一批槽位不必被重复实测几十次。
 _latency_cache: dict[int, tuple[int | None, float]] = {}
+# single-flight：同一槽位的并发探测合并成一次真实探针
+_inflight_measure: dict[int, asyncio.Future] = {}
+
+
+def _safe_url(url: str) -> str:
+    """把订阅 URL 脱敏成 ``scheme://host/path``（丢弃 userinfo/query/fragment）。
+
+    订阅地址常带 ``?token=SECRET``，原始串进日志或 ``last_error`` 就等于
+    把线路凭据泄露到管理接口（findings-C.md C-01）。
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        path = (parts.path or "")[:40]
+        return f"{parts.scheme}://{host}{path}" if host else "订阅地址"
+    except ValueError:
+        return "订阅地址"
+
+
+def _safe_text(value, limit: int = 300) -> str:
+    """异常/上游文本落库或回接口前统一裁剪 + 去控制字符。"""
+    if value is None:
+        return ""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text.strip()[:limit]
+
 
 
 @dataclass
@@ -42,8 +81,10 @@ class ProxyPool:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._optimize_lock = asyncio.Lock()
+        self._repair_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
+        self._pending_force = False
         self.refreshing = False
         self.last_refresh_at: datetime | None = None
         self.last_refresh_monotonic = 0.0
@@ -55,10 +96,41 @@ class ProxyPool:
         return settings.proxy_enabled
 
     def _subscription_urls(self) -> list[str]:
-        """解析订阅地址列表，支持换行、逗号、分号分隔多订阅。"""
+        """解析订阅地址列表，支持换行、逗号、分号分隔多订阅。
+
+        只接受 http/https，且必须是能解析出 host 的完整 URL：
+        ``file://``、``data:``、``http:///x`` 一律丢弃（订阅拉取不该能读本地文件）。
+        """
         raw = settings.proxy_subscription_url or ""
         parts = re.split(r"[\r\n,;]+", raw)
-        return [p.strip() for p in parts if p.strip().startswith("http")]
+        urls: list[str] = []
+        for item in parts:
+            candidate = item.strip()
+            if not candidate.startswith(("http://", "https://")):
+                continue
+            try:
+                if not urlsplit(candidate).hostname:
+                    continue
+            except ValueError:
+                continue
+            urls.append(candidate)
+        return urls
+
+
+    def _fetch_one(self, client: httpx.Client, url: str) -> bytes:
+        """流式读取单个订阅，超过大小上限立即中止（不把 body 全读进内存）。"""
+        chunks: list[bytes] = []
+        total = 0
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > _MAX_SUBSCRIPTION_BYTES:
+                    raise ValueError(
+                        f"订阅体超过 {_MAX_SUBSCRIPTION_BYTES // (1024 * 1024)}MiB 上限"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
 
     def _fetch_sync(self) -> list:
         """同步拉取并合并所有订阅源中的节点（带重试与标准浏览器 UA 防拦截）。"""
@@ -75,24 +147,28 @@ class ProxyPool:
         }
         all_nodes = []
         seen_tags = set()
-        errors = []
+        errors: list[str] = []
+        started = time.monotonic()
 
         with httpx.Client(
-            timeout=30,
+            timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
             follow_redirects=True,
             trust_env=False,
             headers=headers,
         ) as client:
             for url in urls:
-                last_err = None
+                safe = _safe_url(url)
+                if time.monotonic() - started > _FETCH_TOTAL_BUDGET:
+                    errors.append(f"{safe}:超时预算已用尽")
+                    logger.warning("拉取订阅超出总预算 %.0fs，提前结束", _FETCH_TOTAL_BUDGET)
+                    break
                 for attempt in range(3):
                     try:
-                        resp = client.get(url)
-                        resp.raise_for_status()
-                        nodes = parse_subscription(resp.content)
+                        content = self._fetch_one(client, url)
+                        nodes = parse_subscription(content)
                         logger.info(
                             "从订阅源 %s 成功拉取并解析出 %d 个节点",
-                            url[:45],
+                            safe,
                             len(nodes),
                         )
                         for node in nodes:
@@ -101,27 +177,26 @@ class ProxyPool:
                                 all_nodes.append(node)
                         break
                     except Exception as exc:  # noqa: BLE001
-                        last_err = exc
+                        # 只记录异常类型：异常字符串里常带完整 URL（含 token）
+                        errors.append(f"{safe}:{type(exc).__name__}")
                         logger.warning(
                             "订阅 %s 获取失败（第 %s 次）: %s",
-                            url[:45],
+                            safe,
                             attempt + 1,
                             type(exc).__name__,
                         )
                         time.sleep(1.5 * (attempt + 1))
-                if last_err is not None:
-                    errors.append((url, last_err))
 
         if not all_nodes:
-            raise RuntimeError(
-                f"所有代理订阅获取均失败: {errors}" if errors else "无有效节点"
-            )
+            detail = "；".join(errors[:4]) if errors else "无有效节点"
+            raise RuntimeError(f"所有代理订阅获取均失败: {detail}")
         logger.info(
             "多订阅节点合并完成：共解析出 %d 个有效节点 (来源 %d 个订阅源)",
             len(all_nodes),
             len(urls),
         )
         return all_nodes
+
 
     async def _fetch_nodes(self) -> list:
         return await asyncio.to_thread(self._fetch_sync)
@@ -133,14 +208,23 @@ class ProxyPool:
                 for node in (await db.execute(select(ProxyNode))).scalars().all()
             }
             result = []
+            seen_tags: set[str] = set()
             for item in parsed:
-                node = existing.get(item.tag)
+                # DB 列宽必须在这里收敛：超长 name/host 在 Postgres 会整轮 refresh 500，
+                # 在 SQLite 会被静默截断导致 tag 冲突（findings-C.md M-02）。
+                tag = str(item.tag)[:32]
+                if not tag or tag in seen_tags:
+                    continue
+                seen_tags.add(tag)
+                name = str(item.name or "")[:128]
+                host = str(item.host or "")[:255]
+                node = existing.get(tag)
                 if node is None:
                     node = ProxyNode(
-                        tag=item.tag,
-                        name=item.name,
-                        scheme=item.scheme,
-                        host=item.host,
+                        tag=tag,
+                        name=name,
+                        scheme=str(item.scheme)[:16],
+                        host=host,
                         port=item.port,
                         config_json=json.dumps(
                             item.outbound, ensure_ascii=False
@@ -148,14 +232,25 @@ class ProxyPool:
                     )
                     db.add(node)
                 else:
-                    node.name = item.name
-                    node.scheme = item.scheme
-                    node.host = item.host
+                    node.name = name
+                    node.scheme = str(item.scheme)[:16]
+                    node.host = host
                     node.port = item.port
                     node.config_json = json.dumps(
                         item.outbound, ensure_ascii=False
                     )
                 result.append(node)
+            # 订阅里已经消失的节点：不删行（保持 DB 语义/历史），但标死并让出槽位，
+            # 否则它们会永远参与「最久没测」轮转，白烧体检预算。
+            for tag, node in existing.items():
+                if tag in seen_tags:
+                    continue
+                if node.slot_port is None and not node.healthy:
+                    continue
+                node.healthy = False
+                node.slot_index = None
+                node.slot_port = None
+                node.last_error = "订阅中已不存在"
             await db.commit()
             for node in result:
                 await db.refresh(node)
@@ -203,8 +298,9 @@ class ProxyPool:
                 node.latency_ms if node.latency_ms is not None else 99999
             )
         )
-        # 在役节点只保留必要数量，剩下载荷留给探索新节点
-        keep_service = in_service[: max(settings.proxy_max_slots + 2, 5)]
+        # 在役节点只保留必要数量，剩下载荷留给探索新节点；同时不能超过总预算，
+        # 否则 proxy_health_candidates 调小时预算形同虚设（findings-C.md M-01）。
+        keep_service = in_service[: min(budget, max(settings.proxy_max_slots + 2, 5))]
 
         chosen: list[ProxyNode] = list(keep_service)
         seen = {id(node) for node in chosen}
@@ -246,7 +342,7 @@ class ProxyPool:
             self.last_error = "临近开抢，已跳过刷新（避免重启 sing-box 断流）"
             logger.info("临近开抢，跳过本轮代理池刷新")
             return
-        if not await lease.acquire("proxy_manager", ttl_seconds=60):
+        if not await lease.acquire("proxy_manager", ttl_seconds=_MANAGER_LEASE_TTL):
             self.last_error = "其他 worker 正在管理代理池"
             return
         async with self._lock:
@@ -271,11 +367,20 @@ class ProxyPool:
                     await manager.start(nodes)
 
                     for index, node in enumerate(candidates):
-                        if index % 3 == 0 and not await lease.acquire(
-                            "proxy_manager", ttl_seconds=60
+                        # 每个候选前都续约：一轮体检可能远超租约时长（C-05）
+                        if not await lease.acquire(
+                            "proxy_manager", ttl_seconds=_MANAGER_LEASE_TTL
                         ):
                             raise RuntimeError("代理管理权已转移到其他 worker")
-                        result = await manager.test_node(node.tag)
+                        # 单节点异常隔离：一个坏 tag/一次 API 抖动不能中断整轮刷新（H-04）
+                        try:
+                            result = await manager.test_node(node.tag)
+                        except Exception as exc:  # noqa: BLE001
+                            result = {
+                                "ok": False,
+                                "latency_ms": None,
+                                "error": f"test_failed:{type(exc).__name__}",
+                            }
                         node.last_checked_at = utcnow()
                         node.latency_ms = result.get("latency_ms")
                         if result.get("ok"):
@@ -286,7 +391,10 @@ class ProxyPool:
                         else:
                             node.healthy = False
                             node.fail_count += 1
-                            node.last_error = str(result.get("error"))[:255]
+                            node.last_error = _safe_text(result.get("error"), 255)
+                        # 小事务：别让网络等待期间一直占着同一个连接/长事务（H-04）
+                        if (index + 1) % _HEALTH_COMMIT_EVERY == 0:
+                            await db.commit()
                     await db.commit()
 
                 healthy.sort(
@@ -326,7 +434,9 @@ class ProxyPool:
                         return
                     raise RuntimeError("所有候选节点均未通过腾讯接口检测")
 
-                if not await lease.acquire("proxy_manager", ttl_seconds=60):
+                if not await lease.acquire(
+                    "proxy_manager", ttl_seconds=_MANAGER_LEASE_TTL
+                ):
                     raise RuntimeError("代理管理权已转移到其他 worker")
                 # 只把「够快」的节点排进槽位；剩下的名额若没有合格节点，
                 # 才用较慢的补齐（并明确告警，避免慢节点悄悄吃掉抢购窗口）
@@ -342,27 +452,41 @@ class ProxyPool:
                     remainder = [
                         node for node in healthy if node not in selected
                     ]
-                    selected += remainder[: settings.proxy_max_slots - len(selected)]
-                    logger.warning(
-                        "合格（<%dms）节点只有 %d 个，用较慢节点补齐到 %d 个",
-                        fast_limit,
-                        len(fast),
-                        len(selected),
-                    )
+                    extra = remainder[: settings.proxy_max_slots - len(selected)]
+                    if extra:
+                        selected += extra
+                        logger.warning(
+                            "合格（<%dms）节点只有 %d 个，用较慢节点补齐到 %d 个",
+                            fast_limit,
+                            len(fast),
+                            len(selected),
+                        )
                 self.active_nodes = [node.id for node in selected]
                 slot_ports = {item["index"]: item["port"] for item in manager.slots()}
+                # 先做完 selector 切换（网络等待），再一次性写库，把事务窗口压到最小
+                switched: list[tuple[int, ProxyNode]] = []
+                for index, node in enumerate(selected):
+                    if await manager.switch_slot(index, node):
+                        switched.append((index, node))
+                    else:
+                        # 切换失败说明该槽位不在当前 sing-box 槽位表里：
+                        # 绝不能把端口写进 DB，否则客户端会被指向一个不存在/错节点的端口
+                        logger.warning("槽位 %s 切换失败，跳过绑定", index)
+                infos = await asyncio.gather(
+                    *(manager.exit_info(index) for index, _ in switched),
+                    return_exceptions=True,
+                )
                 async with SessionLocal() as db:
                     await db.execute(
                         update(ProxyNode).values(slot_index=None, slot_port=None)
                     )
-                    for index, node in enumerate(selected):
-                        await manager.switch_slot(index, node)
+                    for (index, node), info in zip(switched, infos, strict=False):
                         db_node = await db.get(ProxyNode, node.id)
-                        if db_node is not None:
-                            db_node.slot_index = index
-                            db_node.slot_port = slot_ports.get(index)
-                        info = await manager.exit_info(index)
-                        if info and db_node is not None:
+                        if db_node is None:
+                            continue
+                        db_node.slot_index = index
+                        db_node.slot_port = slot_ports.get(index)
+                        if isinstance(info, dict) and info:
                             db_node.exit_ip = info.get("exit_ip")
                             db_node.country = info.get("country")
                     await db.commit()
@@ -373,7 +497,8 @@ class ProxyPool:
                 _latency_cache.clear()
                 # 刚换完节点的槽位连接是冷的，且体检用的共享 selector 不保证
                 # 结果可信，这里逐槽实测一遍并自动换掉不通的出口。
-                repair = await self.repair_slots()
+                repair = await self.repair_slots(from_refresh=True)
+
                 await log_event(
                     "proxy",
                     "proxy_refresh_done",
@@ -389,7 +514,8 @@ class ProxyPool:
                     },
                 )
             except Exception as exc:  # noqa: BLE001
-                message = str(exc) or type(exc).__name__
+                # 只留安全文本：异常字符串可能带订阅 URL/凭据（C-01）
+                message = _safe_text(str(exc) or type(exc).__name__, 300)
                 self.last_error = message
                 logger.exception("代理池刷新失败")
                 await log_event(
@@ -449,10 +575,31 @@ class ProxyPool:
             return True
         return time.monotonic() - self.last_refresh_monotonic > interval_seconds
 
-    def start_refresh(self, force: bool = False) -> None:
+    def start_refresh(self, force: bool = False) -> bool:
+        """排一轮刷新；返回是否真的新起了任务。
+
+        已有任务在跑时：``force`` 请求不会被丢弃，而是记成「待补跑」，
+        当前任务结束后自动再跑一轮 force（否则管理员点了刷新却毫无反应）。
+        """
         if self._refresh_task is not None and not self._refresh_task.done():
-            return
+            if force:
+                self._pending_force = True
+            return False
         self._refresh_task = asyncio.create_task(self.refresh(force=force))
+        self._refresh_task.add_done_callback(self._on_refresh_done)
+        return True
+
+    def _on_refresh_done(self, task: asyncio.Task) -> None:
+        """接收任务异常，避免 'Task exception was never retrieved'（M-10）。"""
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                self.last_error = _safe_text(str(exc), 300) or type(exc).__name__
+                logger.error("代理池刷新任务异常退出: %s", type(exc).__name__)
+        if self._pending_force:
+            self._pending_force = False
+            logger.info("补跑管理员强制刷新")
+            self.start_refresh(force=True)
 
     def start_watchdog(self) -> None:
         """启动守护循环：sing-box 掉了自动拉起，节点变差时定期换血。"""
@@ -470,14 +617,25 @@ class ProxyPool:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            except asyncio.CancelledError:
                 pass
+            except Exception:  # noqa: BLE001 - 关闭阶段不再抛
+                logger.warning("代理池看门狗退出时异常", exc_info=True)
 
     async def _session_imminent(self) -> bool:
-        """临近开抢时不要重启 sing-box（会断流，毁掉正在进行的抢购）。"""
-        guard = max(0, settings.proxy_refresh_guard_seconds)
+        """临近开抢时不要重启 sing-box（会断流，毁掉正在进行的抢购）。
+
+        守卫取两个配置的最大值：调度器用 ``proxy_refresh_start_guard_seconds``(420s)
+        决定「不发起刷新」，而池内只按 ``proxy_refresh_guard_seconds``(180s) 判断，
+        会让看门狗在 T-300s 这个被刻意避开的窗口里重启 sing-box（findings-C.md H-08）。
+        """
+        guard = max(
+            max(0, settings.proxy_refresh_guard_seconds),
+            max(0, settings.proxy_refresh_start_guard_seconds),
+        )
         if guard <= 0:
             return False
+
         now = utcnow()
         deadline = now + timedelta(seconds=guard)
         # 下界只对 queued 生效：running 任务的 not_before 恒为 T-60s，
@@ -649,19 +807,38 @@ class ProxyPool:
                 .order_by(ProxyNode.slot_index.asc())
             )
         ).scalars().all()
-        return [
-            SlotRef(
-                index=node.slot_index or 0,
-                port=node.slot_port or 0,
-                node_id=node.id,
-                node_tag=node.tag,
-                node_name=node.name,
-                exit_ip=node.exit_ip,
+        # 端口以 manager 实际槽位表为准：单进程内 manager 才是「哪些端口在监听」的事实来源，
+        # DB 里的 slot_port 可能因刷新中断/修复半途/人工改库而与实际漂移，
+        # 拿错端口会把浏览器打到别的出口（表现为 CONNECTION_RESET → 误标死节点，M-12）。
+        live_ports = (
+            {info["index"]: info["port"] for info in manager.slots()}
+            if manager.running
+            else {}
+        )
+        slots: list[SlotRef] = []
+        for node in nodes:
+            index = node.slot_index or 0
+            if live_ports and index not in live_ports:
+                # 该 index 在当前 sing-box 里不存在 → 这条绑定不可用，跳过
+                continue
+            slots.append(
+                SlotRef(
+                    index=index,
+                    port=live_ports.get(index) or (node.slot_port or 0),
+                    node_id=node.id,
+                    node_tag=node.tag,
+                    node_name=node.name,
+                    exit_ip=node.exit_ip,
+                )
             )
-            for node in nodes
-        ]
+        return slots
 
-    async def repair_slots(self, max_try_per_slot: int = 8) -> dict[str, int]:
+    async def repair_slots(
+        self,
+        max_try_per_slot: int = 8,
+        from_refresh: bool = False,
+        budget_seconds: float | None = None,
+    ) -> dict[str, int]:
         """逐槽实测，把不通的槽位换到能出网的候选节点。
 
         为什么必须单独做一遍：``refresh()`` 用共用的 ``proxy-test-out``
@@ -670,14 +847,38 @@ class ProxyPool:
         这里改成**每个槽位走自己的端口**探测，是唯一可信的判据。
 
         切换只动 Clash API 的 selector，不重启 sing-box，不会断流。
+
+        并发约束（findings-C.md C-03）：本函数会同时改 selector 和槽位表，
+        必须独占；refresh 内部调用要传 ``from_refresh=True`` 才能穿过
+        「正在刷新就跳过」的保护。
         """
         if not manager.running:
             return {"total": 0, "alive": 0, "repaired": 0}
+        # 外部调用（管理接口 / 调度器）在刷新期间直接放弃：刷新末尾自己会修
+        if self.refreshing and not from_refresh:
+            logger.info("代理池正在刷新，跳过本次槽位修复")
+            return {"total": 0, "alive": 0, "repaired": 0, "skipped": "refreshing"}
+        async with self._repair_lock:
+            return await self._repair_slots_locked(
+                max_try_per_slot=max_try_per_slot,
+                budget_seconds=budget_seconds,
+            )
+
+    async def _repair_slots_locked(
+        self,
+        max_try_per_slot: int = 8,
+        budget_seconds: float | None = None,
+    ) -> dict[str, int]:
         slots = manager.slots()
         if not slots:
             return {"total": 0, "alive": 0, "repaired": 0}
 
         timeout = max(2.0, min(6.0, settings.proxy_check_timeout))
+        deadline = time.monotonic() + (
+            budget_seconds
+            if budget_seconds is not None
+            else max(30.0, settings.proxy_optimize_budget_seconds * 4)
+        )
         probes = await asyncio.gather(
             *(manager.slot_alive(info["index"], timeout) for info in slots)
         )
@@ -718,11 +919,18 @@ class ProxyPool:
             for _ in range(max_try_per_slot):
                 if cursor >= len(candidates):
                     break
+                if time.monotonic() >= deadline:
+                    logger.warning("槽位修复超出时间预算，提前结束")
+                    break
+                if not await lease.acquire(
+                    "proxy_manager", ttl_seconds=_MANAGER_LEASE_TTL
+                ):
+                    logger.warning("槽位修复中丢失代理管理权，提前结束")
+                    break
                 node = candidates[cursor]
                 cursor += 1
-                try:
-                    await manager.switch_slot(index, node)
-                except Exception:  # noqa: BLE001 - 切不过去就试下一个
+                # 返回 False（槽位不在当前槽位表）或抛错都换下一个候选
+                if not await manager.switch_slot(index, node):
                     continue
                 if not await manager.slot_alive(index, timeout):
                     continue
@@ -777,26 +985,56 @@ class ProxyPool:
         }
 
     async def _measure_slot(self, index: int) -> int | None:
-        """实测槽位延迟，带短超时 + 短缓存。
+        """实测槽位延迟，带短超时 + 短缓存 + 并发合并（single-flight）。
 
         多账号会在同一时刻各自做优化；若每个账号都把 5 个槽位测一遍，
-        既拖时间又会把代理打满。缓存让同一轮（20s 内）只测一次。
+        既拖时间又会把代理打满。缓存让同一轮（20s 内）只测一次；
+        缓存未命中且已有同槽位的探针在飞时，直接等那次结果，不再发第二个探针。
+        只缓存成功值：失败（None）缓存 20s 会让已恢复的槽位在开抢瞬间被当成死的（M-11）。
         """
         ttl = max(0.0, settings.proxy_optimize_cache_seconds)
-        now = time.monotonic()
         cached = _latency_cache.get(index)
-        if cached is not None and ttl > 0 and now - cached[1] <= ttl:
+        if cached is not None and ttl > 0 and time.monotonic() - cached[1] <= ttl:
             return cached[0]
 
-        ok, latency = await manager.slot_latency(
-            index, timeout=max(1.0, settings.proxy_optimize_probe_timeout)
-        )
-        value = latency if ok else None
-        _latency_cache[index] = (value, now)
-        return value
+        inflight = _inflight_measure.get(index)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        _inflight_measure[index] = future
+        try:
+            ok, latency = await manager.slot_latency(
+                index, timeout=max(1.0, settings.proxy_optimize_probe_timeout)
+            )
+            value = latency if ok and latency is not None else None
+            if value is not None:
+                _latency_cache[index] = (value, time.monotonic())
+            else:
+                _latency_cache.pop(index, None)
+            if not future.done():
+                future.set_result(value)
+            return value
+        except asyncio.CancelledError:
+            # 发起者被取消（客户端断开/任务收尾）时也要唤醒等待者，否则它们会永久挂住
+            if not future.done():
+                future.set_result(None)
+            raise
+        except Exception:
+            if not future.done():
+                future.set_result(None)
+            raise
+        finally:
+            _inflight_measure.pop(index, None)
 
     def _invalidate_latency(self, index: int) -> None:
         _latency_cache.pop(index, None)
+
+    def _probe_timeout(self) -> float:
+        """使用前复检的超时：宁可短（客户请求在等），但别短于一次冷握手。"""
+        base = max(2.0, settings.proxy_optimize_probe_timeout * 2)
+        return min(base, max(2.0, settings.proxy_check_timeout))
 
     async def prepare_card_proxy(self, card_key: str) -> tuple[str | None, dict]:
         """开抢前给卡密挑一个「最快且能出网」的出口。
@@ -811,12 +1049,14 @@ class ProxyPool:
         if not manager.running:
             return None, {"skipped": "manager_not_running"}
 
-        deadline = time.monotonic() + max(0.0, settings.proxy_optimize_budget_seconds)
-
         # 互斥锁保护：多账号并发优化时必须排队分配并绑定，
         # 否则所有账号会在同一毫秒看到同个最快槽位，导致多个账号挤到同一个出口！
-        # 依赖 _latency_cache (20s TTL)，除首个账号外，其余优化在 1~2ms 内完成。
+        # 预算**拿锁之后**才起算：排队时间不能吃掉探测预算，否则后到的账号
+        # 会直接判定「无可用槽位」丢掉抢购窗口（findings-C.md C-04）。
         async with self._optimize_lock:
+            deadline = time.monotonic() + max(
+                0.0, settings.proxy_optimize_budget_seconds
+            )
             async with SessionLocal() as db:
                 card = (
                     await db.execute(select(CardKey).where(CardKey.key == card_key))
@@ -874,17 +1114,23 @@ class ProxyPool:
                     and counts.get(s.node_id, 0) < cap
                 ][: max(0, settings.proxy_optimize_max_candidates)]
 
-                for candidate in others:
-                    # 时间预算用尽就停：开抢前宁可少测一个，也不能拖过开抢时刻
-                    if time.monotonic() >= deadline:
-                        logger.info(
-                            "出口优选超出时间预算（%.0fs），按已测结果决定",
-                            settings.proxy_optimize_budget_seconds,
-                        )
-                        break
-                    measured[candidate.index] = await self._measure_slot(
-                        candidate.index
+                # 并发探测（+ single-flight 合并），单账号最坏耗时 ≈ 一次 probe_timeout，
+                # 而不是 proxy_optimize_max_candidates 次串行累加。
+                pending = [s for s in others if time.monotonic() < deadline]
+                if len(pending) < len(others):
+                    logger.info(
+                        "出口优选超出时间预算（%.0fs），按已测结果决定",
+                        settings.proxy_optimize_budget_seconds,
                     )
+                if pending:
+                    results = await asyncio.gather(
+                        *(self._measure_slot(s.index) for s in pending),
+                        return_exceptions=True,
+                    )
+                    for candidate, value in zip(pending, results, strict=False):
+                        measured[candidate.index] = (
+                            value if isinstance(value, int) else None
+                        )
 
                 alive = [
                     s
@@ -977,75 +1223,80 @@ class ProxyPool:
                 raise RuntimeError("代理池正在初始化，请稍后重试")
             return None
 
-        slots = await self._db_slots(db)
-        if not slots:
-            # 首次刷新要启动 sing-box 并逐个节点体检，不能卡住客户请求；
-            # 后台刷新完成后，后续任务会自动拿到槽位。
-            self.start_refresh()
-            if settings.proxy_required:
-                raise RuntimeError("代理池正在初始化，请稍后重试")
-            return None
-
-        slot = next(
-            (item for item in slots if item.node_id == card.proxy_node_id),
-            None,
-        )
-        # 已绑定的槽位必须先复检：节点可能在两次刷新之间失效，
-        # 继续复用会让浏览器直接 ERR_CONNECTION_RESET。
-        if slot is not None and settings.proxy_verify_before_use:
-            if not await manager.slot_alive(slot.index):
-                await self._mark_slot_dead(db, slot, "使用前复检失败")
-                slots = [item for item in slots if item.node_id != slot.node_id]
-                slot = None
-
-        if slot is not None and (
-            card.proxy_port != slot.port
-            or card.proxy_slot != slot.index
-            or card.proxy_exit_ip != slot.exit_ip
-        ):
-            card.proxy_slot = slot.index
-            card.proxy_port = slot.port
-            card.proxy_exit_ip = slot.exit_ip
-            await db.commit()
-            await db.refresh(card)
-        if slot is None:
-            # 重新挑选时排除刚刚判定失效的节点；换槽后必须复检新槽，
-            # 否则可能从「一个死槽」换到「另一个死槽」，浏览器照样 reset
-            for _ in range(2):  # 最多尝试 2 个新槽，避免复检拖死准备窗口
-                slot = await self._pick_slot(db, slots)
-                if slot is None:
-                    break
-                if not settings.proxy_verify_before_use:
-                    break
-                if await manager.slot_alive(slot.index):
-                    break
-                await self._mark_slot_dead(db, slot, "换槽后复检失败")
-                slots = [item for item in slots if item.node_id != slot.node_id]
-                slot = None
-            if slot is None:
+        # 与 prepare_card_proxy 共用同一把锁：保证「读占用计数 → 复检 → 绑定」
+        # 这一段原子执行，否则并发客户会同时选中同一个最空槽位、击穿
+        # proxy_max_tasks_per_slot 上限（findings-C.md H-07）。
+        async with self._optimize_lock:
+            slots = await self._db_slots(db)
+            if not slots:
+                # 首次刷新要启动 sing-box 并逐个节点体检，不能卡住客户请求；
+                # 后台刷新完成后，后续任务会自动拿到槽位。
+                self.start_refresh()
                 if settings.proxy_required:
-                    raise RuntimeError("没有可用的代理出口，请稍后重试")
+                    raise RuntimeError("代理池正在初始化，请稍后重试")
                 return None
-            card.proxy_node_id = slot.node_id
-            card.proxy_slot = slot.index
-            card.proxy_port = slot.port
-            card.proxy_exit_ip = slot.exit_ip
-            card.proxy_assigned_at = utcnow()
-            await db.commit()
-            await db.refresh(card)
-            await log_event(
-                "proxy",
-                "proxy_assign",
-                f"分配代理槽位 {slot.index} / {slot.node_name}",
-                key=card.key,
-                detail={
-                    "node_id": slot.node_id,
-                    "slot": slot.index,
-                    "port": slot.port,
-                },
-            )
 
-        return f"http://{settings.proxy_gateway_host}:{slot.port}"
+            slot = next(
+                (item for item in slots if item.node_id == card.proxy_node_id),
+                None,
+            )
+            # 已绑定的槽位必须先复检：节点可能在两次刷新之间失效，
+            # 继续复用会让浏览器直接 ERR_CONNECTION_RESET。
+            if slot is not None and settings.proxy_verify_before_use:
+                # 用短超时：这是在客户请求路径上，15s 级超时等不起（H-07）
+                if not await manager.slot_alive(slot.index, self._probe_timeout()):
+                    await self._mark_slot_dead(db, slot, "使用前复检失败")
+                    slots = [item for item in slots if item.node_id != slot.node_id]
+                    slot = None
+
+            if slot is not None and (
+                card.proxy_port != slot.port
+                or card.proxy_slot != slot.index
+                or card.proxy_exit_ip != slot.exit_ip
+            ):
+                card.proxy_slot = slot.index
+                card.proxy_port = slot.port
+                card.proxy_exit_ip = slot.exit_ip
+                await db.commit()
+                await db.refresh(card)
+            if slot is None:
+                # 重新挑选时排除刚刚判定失效的节点；换槽后必须复检新槽，
+                # 否则可能从「一个死槽」换到「另一个死槽」，浏览器照样 reset
+                for _ in range(3):  # 最多尝试 3 个新槽，仍受准备窗口约束
+                    slot = await self._pick_slot(db, slots)
+                    if slot is None:
+                        break
+                    if not settings.proxy_verify_before_use:
+                        break
+                    if await manager.slot_alive(slot.index, self._probe_timeout()):
+                        break
+                    await self._mark_slot_dead(db, slot, "换槽后复检失败")
+                    slots = [item for item in slots if item.node_id != slot.node_id]
+                    slot = None
+                if slot is None:
+                    if settings.proxy_required:
+                        raise RuntimeError("没有可用的代理出口，请稍后重试")
+                    return None
+                card.proxy_node_id = slot.node_id
+                card.proxy_slot = slot.index
+                card.proxy_port = slot.port
+                card.proxy_exit_ip = slot.exit_ip
+                card.proxy_assigned_at = utcnow()
+                await db.commit()
+                await db.refresh(card)
+                await log_event(
+                    "proxy",
+                    "proxy_assign",
+                    f"分配代理槽位 {slot.index} / {slot.node_name}",
+                    key=card.key,
+                    detail={
+                        "node_id": slot.node_id,
+                        "slot": slot.index,
+                        "port": slot.port,
+                    },
+                )
+
+            return f"http://{settings.proxy_gateway_host}:{slot.port}"
 
     async def check_card_slot_alive(self, key: str) -> bool:
         """按卡密查它当前绑定的槽位是否还能出网。未启用代理时视为正常。"""
@@ -1067,7 +1318,7 @@ class ProxyPool:
             )
             if slot is None:
                 return False
-            if await manager.slot_alive(slot.index):
+            if await manager.slot_alive(slot.index, self._probe_timeout()):
                 return True
             await self._mark_slot_dead(db, slot, "抢购前复检失败")
             return False
@@ -1161,9 +1412,28 @@ class ProxyPool:
         }
 
     async def shutdown(self) -> None:
-        if self._refresh_task is not None and not self._refresh_task.done():
-            self._refresh_task.cancel()
+        """进程退出：先停看门狗，再停刷新任务，最后停 sing-box。
+
+        顺序很关键：看门狗一个 tick 发现 sing-box 不在就会把它**重新拉起来**，
+        所以必须先 cancel 掉它（findings-C.md H-05）。
+        """
+        await self.stop_watchdog()
+        task = self._refresh_task
+        self._refresh_task = None
+        self._pending_force = False
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001 - 关闭阶段只记录
+                logger.warning("退出时刷新任务异常", exc_info=True)
         await manager.stop()
+        try:
+            await lease.release("proxy_manager")
+        except Exception:  # noqa: BLE001 - 退出路径不因租约失败而中断
+            logger.warning("释放代理管理租约失败", exc_info=True)
 
 
 pool = ProxyPool()

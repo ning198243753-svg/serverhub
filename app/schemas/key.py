@@ -85,6 +85,14 @@ class PurchaseStartResponse(BaseModel):
         default=None,
         description="排队任务的开抢时间（服务器本地时间），为空表示立即执行",
     )
+    # 排队分批信息（新增字段，旧前端忽略即可）
+    batch_no: int | None = Field(default=None, description="本场次内的批次号（1 起）")
+    batch_size: int | None = Field(default=None, description="每批执行多少张卡密")
+    batch_session: str | None = Field(
+        default=None, description="该批所属场次 'YYYY-MM-DD HH:MM'"
+    )
+    queue_position: int | None = Field(default=None, description="全局排队位次（1 起）")
+    queue_ahead: int | None = Field(default=None, description="前面还有多少张在排队")
 
 
 class PurchaseStatusResponse(BaseModel):
@@ -97,3 +105,14 @@ class PurchaseStatusResponse(BaseModel):
     pay_url: str | None = None
     scheduled_for: str | None = None
     logs: list[str] = Field(default_factory=list)
+    # 排队分批信息（新增字段，旧前端忽略即可）
+    batch_no: int | None = Field(default=None, description="本场次内的批次号（1 起）")
+    batch_size: int | None = Field(default=None, description="每批执行多少张卡密")
+    batch_session: str | None = Field(
+        default=None, description="该批所属场次 'YYYY-MM-DD HH:MM'"
+    )
+    queue_position: int | None = Field(default=None, description="全局排队位次（1 起）")
+    queue_ahead: int | None = Field(default=None, description="前面还有多少张在排队")
+    in_batch_position: int | None = Field(
+        default=None, description="在本批内的位次（1 起）"
+    )

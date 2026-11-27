@@ -9,11 +9,14 @@
 import asyncio
 import json
 import logging
+import random
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import median
+from typing import Any
 
 import httpx
 
@@ -73,6 +76,111 @@ QR_SELECTORS = (
     "[class*='qr'] img",
     "[class*='qr'] canvas",
 )
+
+
+# ── HTTP 客户端复用 ────────────────────────────────────────────────
+# 每次调用都新建 AsyncClient = 每次都重做 TCP+TLS 握手（跨境代理下
+# 200~600ms），登录复核/可用性探测/单发下单都是低频接口，完全可以复用。
+# Cookie / CSRF 都是逐请求 header，复用同一条连接不会在账号之间串号。
+# keepalive_expiry 取小值：这些接口调用稀疏，避免拿回服务端已关闭的连接
+# （httpx 不自动重试已死长连接）。
+_SHARED_CLIENTS: "weakref.WeakKeyDictionary[Any, dict[tuple[str | None, float, int], httpx.AsyncClient]]" = (
+    weakref.WeakKeyDictionary()
+)
+# 离线自测注入点（None = 真实网络），见 audit/repro_d_*.py
+_TEST_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+def _client_for(
+    proxy: str | None,
+    timeout: float,
+    max_conn: int = 8,
+) -> httpx.AsyncClient:
+    """按 (事件循环, 代理, 超时档位) 复用连接池。
+
+    用 WeakKeyDictionary 以 loop 对象本身为键（而不是 id(loop)）：
+    id 会被回收复用，重载/多 loop 时可能拿到绑在已关闭 loop 上的旧客户端。
+    """
+    loop = asyncio.get_running_loop()
+    cache = _SHARED_CLIENTS.setdefault(loop, {})
+    key = (proxy, float(timeout), max_conn)
+    client = cache.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                timeout,
+                connect=min(3.0, timeout),
+                pool=min(2.0, timeout),
+            ),
+            limits=httpx.Limits(
+                max_connections=max_conn,
+                max_keepalive_connections=max(2, max_conn // 2),
+                keepalive_expiry=15.0,
+            ),
+            follow_redirects=True,
+            trust_env=False,
+            proxy=proxy,
+            http2=False,
+            transport=_TEST_TRANSPORT,
+        )
+        cache[key] = client
+    return client
+
+
+async def aclose_shared_clients() -> None:
+    """进程退出时收敛共享连接池（可选，供生命周期钩子调用）。"""
+    for loop in list(_SHARED_CLIENTS.keys()):
+        cache = _SHARED_CLIENTS.pop(loop)
+        for client in cache.values():
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001 - 关连接失败不影响退出
+                pass
+
+
+def _json_body(payload: dict) -> bytes:
+    """预序列化请求体：齐射循环里每发都 json.dumps 一次纯属浪费 CPU。"""
+    return json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _code_int(value: object) -> int | None:
+    """把上游 code 归一化成 int。
+
+    上游偶尔用字符串回码（"1100205" / "0"），原实现直接和 int 常量比较，
+    字符串永远不相等 → 「系统繁忙」退避、1101001 迟到修正、1100136 售罄
+    判定全部静默失效。归一化后两种写法都能命中。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text and text.lstrip("-").isdigit():
+            try:
+                return int(text)
+            except ValueError:  # pragma: no cover - 位数过长
+                return None
+    return None
+
+
+def _backoff_seconds(streak: int, base: float, cap: float) -> float:
+    """指数退避 + 抖动。
+
+    指数必须截断：`0.3 * 2 ** (streak-1)` 在 streak≈1100 时
+    float 转换直接抛 OverflowError，把整个抢购任务打崩。
+    """
+    if base <= 0 or cap <= 0:
+        return 0.0
+    exponent = min(12, max(0, streak - 1))
+    value = min(cap, base * (2**exponent))
+    if value <= 0:
+        return 0.0
+    return value * (1.0 + random.uniform(0.0, 0.15))
 
 
 def login_state_of(result: object) -> str:
@@ -155,27 +263,22 @@ async def check_login_http(
     data: object = None
     for attempt in range(max(1, attempts)):
         try:
-            async with httpx.AsyncClient(
-                timeout=8.0,
-                follow_redirects=True,
-                trust_env=False,
-                proxy=proxy,
-            ) as client:
-                response = await client.post(
-                    act.vip_info_url,
-                    content=b"{}",
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Content-Type": "application/json",
-                        "Origin": "https://cloud.tencent.com",
-                        "Referer": act.activity_url,
-                        "Cookie": cookie_header,
-                        "x-csrf-token": str(csrf_token).strip(),
-                        "sec-fetch-site": "same-site",
-                        "sec-fetch-mode": "cors",
-                        "sec-fetch-dest": "empty",
-                    },
-                )
+            client = _client_for(proxy, 8.0)
+            response = await client.post(
+                act.vip_info_url,
+                content=b"{}",
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/json",
+                    "Origin": "https://cloud.tencent.com",
+                    "Referer": act.activity_url,
+                    "Cookie": cookie_header,
+                    "x-csrf-token": str(csrf_token).strip(),
+                    "sec-fetch-site": "same-site",
+                    "sec-fetch-mode": "cors",
+                    "sec-fetch-dest": "empty",
+                },
+            )
             if response.status_code >= 400:
                 # 4xx/5xx 属于「拿到了答复但无法判定」，重试也无意义
                 return None
@@ -213,34 +316,29 @@ async def check_goods_available(
         return None
     cookie_header = "; ".join(f"{name}={value}" for name, value in pairs)
     try:
-        async with httpx.AsyncClient(
-            timeout=6.0,
-            follow_redirects=True,
-            trust_env=False,
-            proxy=proxy,
-        ) as client:
-            response = await client.post(
-                act.check_available_url,
-                json={
-                    "activity_id": act.activity_id,
-                    "goods": [{"act_id": act.act_id}],
-                    "preview": 1,
-                },
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Content-Type": "application/json",
-                    "Origin": "https://cloud.tencent.com",
-                    "Referer": act.activity_url,
-                    "Cookie": cookie_header,
-                    "x-csrf-token": str(csrf_token).strip(),
-                    "sec-fetch-site": "same-site",
-                    "sec-fetch-mode": "cors",
-                    "sec-fetch-dest": "empty",
-                },
-            )
-            if response.status_code >= 400:
-                return {"code": response.status_code, "msg": response.text[:200]}
-            return response.json()
+        client = _client_for(proxy, 6.0)
+        response = await client.post(
+            act.check_available_url,
+            json={
+                "activity_id": act.activity_id,
+                "goods": [{"act_id": act.act_id}],
+                "preview": 1,
+            },
+            headers={
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/json",
+                "Origin": "https://cloud.tencent.com",
+                "Referer": act.activity_url,
+                "Cookie": cookie_header,
+                "x-csrf-token": str(csrf_token).strip(),
+                "sec-fetch-site": "same-site",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-dest": "empty",
+            },
+        )
+        if response.status_code >= 400:
+            return {"code": response.status_code, "msg": response.text[:200]}
+        return response.json()
     except Exception as exc:  # noqa: BLE001
         logger.debug("商品可用性探测失败: %s", exc)
         return None
@@ -337,17 +435,12 @@ async def do_goods_http_once(
     }
     headers = _http_purchase_headers(cookie_header, str(csrf_token).strip(), act)
     try:
-        async with httpx.AsyncClient(
-            timeout=6.0,
-            follow_redirects=True,
-            trust_env=False,
-            proxy=proxy,
-        ) as client:
-            response = await client.post(
-                act.do_goods_url,
-                json=payload,
-                headers=headers,
-            )
+        client = _client_for(proxy, 6.0)
+        response = await client.post(
+            act.do_goods_url,
+            json=payload,
+            headers=headers,
+        )
     except Exception:  # noqa: BLE001 - 网络异常交给调用方继续重试
         return None
     if response.status_code >= 400:
@@ -478,6 +571,8 @@ async def rapid_purchase_http(
         },
         "preview": 0,
     }
+    # 预序列化：齐射期间每发都 json.dumps 一次是纯 CPU 浪费
+    body = _json_body(payload_base)
 
     async def notify(message: str) -> None:
         logger.info(message)
@@ -497,11 +592,12 @@ async def rapid_purchase_http(
     )
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(6.0, connect=3.0),
+            timeout=httpx.Timeout(6.0, connect=3.0, pool=2.0),
             limits=limits,
             trust_env=False,
             proxy=proxy,
             http2=False,
+            transport=_TEST_TRANSPORT,
         ) as client:
             # 开抢瞬间不要一口气打满：实测窗口内 3 并发就会立刻 408，
             # 一旦被限，后面 10 秒几乎全都作废。所以从 1 个并发起步，
@@ -526,13 +622,13 @@ async def rapid_purchase_http(
                 if limiter is None:
                     return await client.post(
                         act.do_goods_url,
-                        json=payload_base,
+                        content=body,
                         headers=headers,
                     )
                 async with limiter:
                     return await client.post(
                         act.do_goods_url,
-                        json=payload_base,
+                        content=body,
                         headers=headers,
                     )
 
@@ -548,6 +644,23 @@ async def rapid_purchase_http(
             inflight: set[asyncio.Task] = set()
             next_launch = started
 
+            def top_up() -> None:
+                """补满在途，受最小发起间隔约束。
+
+                原实现对这段逻辑抄了两份（等待前 / 处理结果前），行为完全
+                相同；收敛到单点，避免以后只改一处导致两处节奏不一致。
+                """
+                nonlocal next_launch
+                now = time.monotonic()
+                while (
+                    len(inflight) < effective
+                    and now - started < duration
+                    and now >= next_launch
+                ):
+                    inflight.add(asyncio.create_task(fire()))
+                    now = time.monotonic()
+                    next_launch = now + interval
+
             while not success_deal:
                 elapsed = time.monotonic() - started
                 if elapsed >= duration:
@@ -556,14 +669,7 @@ async def rapid_purchase_http(
                     break
 
                 # 补满在途（受最小发起间隔约束）
-                while (
-                    len(inflight) < effective
-                    and time.monotonic() - started < duration
-                    and time.monotonic() >= next_launch
-                ):
-                    task = asyncio.create_task(fire())
-                    inflight.add(task)
-                    next_launch = time.monotonic() + interval
+                top_up()
 
                 if not inflight:
                     await asyncio.sleep(0.01)
@@ -578,14 +684,7 @@ async def rapid_purchase_http(
                     continue
 
                 # 先补发再处理结果：槽位空着的每一毫秒都是白丢的机会
-                while (
-                    len(inflight) < effective
-                    and time.monotonic() - started < duration
-                    and time.monotonic() >= next_launch
-                ):
-                    task = asyncio.create_task(fire())
-                    inflight.add(task)
-                    next_launch = time.monotonic() + interval
+                top_up()
 
                 not_started = False
                 limited_now = False
@@ -618,12 +717,13 @@ async def rapid_purchase_http(
                     except Exception:  # noqa: BLE001
                         transport_errors += 1
                         continue
-                    if isinstance(data, dict) and data.get("code") == 0:
+                    if isinstance(data, dict) and _code_int(data.get("code")) == 0:
                         success_count_total += 1
                         if success_deal is None:
                             success_deal = data
                     elif isinstance(data, dict):
                         code = str(data.get("code"))
+                        code_num = _code_int(code)
                         last_results[code] = str(data.get("msg") or "")[:60]
                         # 服务端走 body 里的 code 表达 CSRF 失效（HTTP 仍是 200）
                         if code.upper() in TRANSIENT_CODES:
@@ -634,7 +734,7 @@ async def rapid_purchase_http(
                             blocked_reason = blocked_reason or str(
                                 data.get("msg") or f"code {code}"
                             )
-                        if code == "1101001" or "尚未开始" in str(data.get("msg")):
+                        if code_num == 1101001 or "尚未开始" in str(data.get("msg")):
                             not_started = True
                         if "频率" in str(data.get("msg") or ""):
                             limited_now = True
@@ -679,7 +779,9 @@ async def rapid_purchase_http(
                 # 限频处理：退避时长设为 0 时完全不退避，保持固定节奏单发试探
                 if limited_now:
                     rate_limited += 1
-                    backoff = min(max_backoff, 0.3 * (2 ** (rate_limited - 1)))
+                    # 指数被截断（_backoff_seconds）：原式 0.3*2**(n-1) 在
+                    # n≈1100 时 float 转换抛 OverflowError，直接把任务打崩
+                    backoff = _backoff_seconds(rate_limited, 0.3, max_backoff)
                     previous = effective
                     effective = max(1, effective // 2)
                     if backoff > 0:
@@ -723,7 +825,7 @@ async def rapid_purchase_http(
                             data = response.json()
                         except Exception:  # noqa: BLE001
                             continue
-                        if isinstance(data, dict) and data.get("code") == 0:
+                        if isinstance(data, dict) and _code_int(data.get("code")) == 0:
                             success_count_total += 1
                             if success_deal is None:
                                 success_deal = data
@@ -734,7 +836,7 @@ async def rapid_purchase_http(
     except CsrfRejected:  # noqa: BLE001 - 理论上不会从这里抛出，保险起见
         csrf_rejected = True
 
-    if success_deal and success_deal.get("code") == 0:
+    if success_deal and _code_int(success_deal.get("code")) == 0:
         deal = success_deal.get("data") or {}
         await notify(
             "下单成功: "
@@ -773,11 +875,18 @@ class FanoutSlot:
 
 # 每个出口常驻一个客户端：开抢前预热好 TLS，开售瞬间零握手成本。
 # 关掉 keepalive 之外的东西（trust_env=False），避免继承宿主机代理环境。
-_FANOUT_CLIENTS: dict[str, httpx.AsyncClient] = {}
+# 键里用 loop 对象本身（WeakKeyDictionary）而不是 id(loop)：客户端与连接池
+# 绑定在创建它的 loop 上，进程内换 loop（测试、热重载）复用旧客户端只会得到
+# 「Event loop is closed」，而 id 会被回收复用，撞上就是脏命中。
+_FANOUT_CLIENTS: "weakref.WeakKeyDictionary[Any, dict[str, httpx.AsyncClient]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def fanout_client(proxy: str) -> httpx.AsyncClient:
-    client = _FANOUT_CLIENTS.get(proxy)
+    loop = asyncio.get_running_loop()
+    cache = _FANOUT_CLIENTS.setdefault(loop, {})
+    client = cache.get(proxy)
     if client is None or client.is_closed:
         client = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=6.0),
@@ -785,9 +894,21 @@ def fanout_client(proxy: str) -> httpx.AsyncClient:
             trust_env=False,
             proxy=proxy,
             http2=False,
+            transport=_TEST_TRANSPORT,
         )
-        _FANOUT_CLIENTS[proxy] = client
+        cache[proxy] = client
     return client
+
+
+async def aclose_fanout_clients() -> None:
+    """收敛所有常驻出口客户端（供进程退出钩子调用）。"""
+    for loop in list(_FANOUT_CLIENTS.keys()):
+        cache = _FANOUT_CLIENTS.pop(loop)
+        for client in cache.values():
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def warmup_fanout_slots(
@@ -838,18 +959,17 @@ async def measure_slot_rtt_ms(
     n = max(1, samples)
     values: list[float] = []
     try:
-        client = fanout_client(proxy) if proxy else None
-        if client is None:
-            client = httpx.AsyncClient(timeout=timeout, trust_env=False)
-            owned = True
-        else:
-            owned = False
+        # 有代理时复用预热好的出口连接；没有代理时也复用（原实现在异常
+        # 路径上漏了 aclose，等于每次测速漏一个连接池）。
+        client = (
+            fanout_client(proxy)
+            if proxy
+            else _client_for(None, timeout, max_conn=2)
+        )
         for _ in range(n):
             started = time.perf_counter()
             await client.post(act.vip_info_url, json={}, headers=headers)
             values.append((time.perf_counter() - started) * 1000)
-        if owned:
-            await client.aclose()
     except Exception:  # noqa: BLE001
         return None
     if not values:
@@ -961,6 +1081,8 @@ async def rapid_purchase_fanout(
         },
         "preview": 0,
     }
+    # 预序列化：齐射期间每发都 json.dumps 一次纯属浪费 CPU
+    body = _json_body(payload)
 
     async def notify(message: str) -> None:
         logger.info(message)
@@ -1014,7 +1136,7 @@ async def rapid_purchase_fanout(
         try:
             response = await client.post(
                 act.do_goods_url,
-                json=payload,
+                content=body,
                 headers=headers,
             )
         except Exception:  # noqa: BLE001 - 传输失败按 -2 记，不影响其他出口
@@ -1058,20 +1180,22 @@ async def rapid_purchase_fanout(
         if not isinstance(data, dict):
             return
         code = data.get("code")
+        # 上游偶尔用字符串回码，归一化后才能命中下面的常量比较
+        code_num = _code_int(code)
         async with lock:
             key = str(code)
             codes[key] = codes.get(key, 0) + 1
             slot_fail_streak.pop(slot.label, None)
             # 收到任何业务响应（非繁忙）就说明这个出口已经缓过来了，
             # 清零连续繁忙计数，下一发回到最短退避
-            if code != 1100205:
+            if code_num != 1100205:
                 congestion_streak.pop(slot.label, None)
-            if code == 0 and success_deal is None:
+            if code_num == 0 and success_deal is None:
                 success_deal = data
                 return
-            if code == 1100136:
+            if code_num == 1100136:
                 sold_out = True
-            not_started_now = code == 1101001 or "尚未开始" in str(
+            not_started_now = code_num == 1101001 or "尚未开始" in str(
                 data.get("msg") or ""
             )
             if not_started_now:
@@ -1102,7 +1226,7 @@ async def rapid_purchase_fanout(
                             0.0,
                             cur - max(1, settings.seckill_fanout_late_step_ms) / 2,
                         )
-            if code == 1100205:
+            if code_num == 1100205:
                 # 「系统繁忙」是软限流：让这个出口歇一会，但不判死，
                 # 真正开售时它照样有机会抢到。
                 # 连续命中越多歇得越久（柔性加压），一收到正常响应立刻清零，
@@ -1117,6 +1241,8 @@ async def rapid_purchase_fanout(
                     time.monotonic() + backoff / 1000
                 )
 
+    # 在途发射任务的强引用集合（在 try 之前定义，异常路径也能安全收口）
+    launch_tasks: set[asyncio.Task] = set()
     try:
         # 所有波次都相对 T0 排程，绝不从「当前时刻」起算 deadline——
         # 否则开售前的等待时间会被算进抢购时长，波次全部落在 T0 之前，
@@ -1162,9 +1288,17 @@ async def rapid_purchase_fanout(
                 await asyncio.sleep(delay)
             await fire(slot)
 
+        # 必须持有在途发射任务的强引用：asyncio 只保存弱引用，
+        # 没人引用的任务可能在 await 点被 GC 掉（这一发请求直接消失），
+        # 异常也会退化成「Task exception was never retrieved」。
+        def spawn(slot: FanoutSlot, index: int) -> None:
+            task = asyncio.create_task(launch(slot, index))
+            launch_tasks.add(task)
+            task.add_done_callback(launch_tasks.discard)
+
         # 第一波：各出口按自己的提前量错开发射，使请求同时抵达服务端
         for _slot in slots:
-            asyncio.create_task(launch(_slot, 1))
+            spawn(_slot, 1)
 
         wave = 2
         while time.monotonic() < deadline and success_deal is None and not sold_out:
@@ -1203,22 +1337,31 @@ async def rapid_purchase_fanout(
                 pending = [
                     v for k, v in slot_cooldown.items() if k not in dead_slots
                 ]
-                if not pending and not dead_slots:
-                    alive = [s for s in slots if s.label not in dead_slots]
-                else:
-                    wait = max(0.02, min(pending) - now) if pending else 0.05
+                if pending:
+                    wait = max(0.02, min(pending) - now)
                     await asyncio.sleep(min(wait, 0.1))
                     continue
-            if not alive:
+                # 既没有存活出口、也没有冷却中的出口 = 全部被网关限频。
+                # 原实现此时 `not pending and not dead_slots` 恒为假，会一直
+                # 空转到 deadline 才打印这句，白占整段窗口。
                 await notify("全部出口都被网关限频，本场已无法继续")
+                break
+            # 每个出口的发射额度（max_per_slot）一旦用尽，fire() 会直接返回，
+            # 继续排波次只会每秒造出上千个空任务空转到 deadline。
+            if not any(
+                per_slot_sent.get(s.label, 0) < max_per_slot
+                for s in slots
+                if s.label not in dead_slots
+            ):
+                await notify("各出口发射额度已用尽，本场结束")
                 break
             if wave <= per_slot:
                 for slot in alive:
-                    asyncio.create_task(launch(slot, wave))
+                    spawn(slot, wave)
             else:
                 # 过了齐射阶段改为轮转发，避免任何一个 IP 被持续加压
                 slot = alive[wave % len(alive)]
-                asyncio.create_task(launch(slot, wave))
+                spawn(slot, wave)
             wave += 1
             # 下一轮的等待交给循环顶部的 gate 判断，这里只做极短让步
             await asyncio.sleep(0.001)
@@ -1227,8 +1370,22 @@ async def rapid_purchase_fanout(
         if success_deal is None:
             await asyncio.sleep(1.2)
     finally:
-        # 客户端常驻复用，这里不关闭；由下一次预热/进程退出统一收敛
-        pass
+        # 客户端常驻复用，这里不关闭；但要给在途发射任务一个收口窗口，
+        # 并把仍未完成的任务取消掉，避免任务泄漏到下一场。
+        try:
+            if launch_tasks:
+                _settled, _pending = await asyncio.wait(
+                    list(launch_tasks), timeout=0.5
+                )
+                for task in _pending:
+                    task.cancel()
+                if _pending:
+                    await asyncio.gather(*_pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            # 用户取消：不再等收口，立刻掐掉所有在途发射任务再向上抛
+            for task in list(launch_tasks):
+                task.cancel()
+            raise
 
     if success_deal is not None:
         deal = success_deal.get("data") or {}

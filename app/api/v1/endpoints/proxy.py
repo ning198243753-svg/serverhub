@@ -32,10 +32,15 @@ async def refresh_proxy() -> ProxyRefreshResponse:
         )
     # 手动刷新显式 force：管理员主动操作优先于「临近开抢不刷新」的守卫，
     # 但必须告知会短暂中断出口（sing-box 会重启）。
-    pool.start_refresh(force=True)
+    started = pool.start_refresh(force=True)
+    message = (
+        "已开始刷新代理池（会短暂重启 sing-box，建议避开开抢前 3 分钟）"
+        if started
+        else "已有刷新任务在运行，本次请求已排队（结束后会自动补跑一轮）"
+    )
     return ProxyRefreshResponse(
         started=True,
-        message="已开始刷新代理池（会短暂重启 sing-box，建议避开开抢前 3 分钟）",
+        message=message,
         status=ProxyStatusResponse(**await pool.status()),
     )
 
@@ -49,7 +54,10 @@ async def repair_proxy_slots() -> dict:
     if not pool.enabled:
         return {"ok": False, "message": "代理池未启用"}
     result = await pool.repair_slots()
+    if result.get("skipped") == "refreshing":
+        return {"ok": False, "message": "代理池正在刷新，稍后再试", **result}
     return {"ok": True, "message": "槽位修复完成", **result}
+
 
 
 @router.get("/nodes", response_model=list[ProxyNodeItem])

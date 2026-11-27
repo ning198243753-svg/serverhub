@@ -2,10 +2,14 @@
 
 优先级：`data/runtime.json` > 环境变量默认值。
 放在 data/ 卷里，容器重建不会丢。
+
+多 worker 场景：缓存带文件指纹（mtime+size），文件被任何进程改动后
+下一次读取自动失效，避免「A worker 切了 http、B worker 还按 browser 跑」。
 """
 
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +30,7 @@ _DEFAULTS: dict[str, Any] = {
 
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
+_cache_stamp: tuple[int, int] | None = None
 
 
 def config_path() -> Path:
@@ -35,18 +40,30 @@ def config_path() -> Path:
     return path
 
 
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
 def _env_default_purchase_mode() -> str:
     """环境变量 PURCHASE_HTTP_FIRST 作为缺省值。"""
     return "http" if settings.purchase_http_first else "browser"
 
 
 def _load() -> dict[str, Any]:
-    global _cache
-    if _cache is not None:
-        return _cache
+    global _cache, _cache_stamp
+
+    path = config_path()
+    stamp = _stamp(path)
+    cached = _cache
+    if cached is not None and stamp == _cache_stamp:
+        return cached
+
     data = dict(_DEFAULTS)
     data["purchase_mode"] = _env_default_purchase_mode()
-    path = config_path()
     if path.is_file():
         try:
             stored = json.loads(path.read_text(encoding="utf-8"))
@@ -57,25 +74,38 @@ def _load() -> dict[str, Any]:
         except Exception:  # noqa: BLE001 - 配置损坏时回退默认值
             logger.warning("运行时配置解析失败，使用默认值: %s", path)
     _cache = data
+    _cache_stamp = _stamp(path)
     return _cache
 
 
 def _save(data: dict[str, Any]) -> None:
-    global _cache
+    global _cache, _cache_stamp
+
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    tmp.replace(path)
+    # 临时文件名带 pid+线程号：多 worker 同时写不会互相覆盖出半截 JSON
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:  # pragma: no cover - 清理失败不影响主流程
+                pass
     _cache = data
+    _cache_stamp = _stamp(path)
 
 
 def reload() -> dict[str, Any]:
-    global _cache
+    global _cache, _cache_stamp
     with _lock:
         _cache = None
+        _cache_stamp = None
         return dict(_load())
 
 

@@ -118,10 +118,15 @@ class BrowserPool:
             browser = await self.get_browser()
             try:
                 context = await create_context(browser, storage_state, proxy)
-            except Exception:  # noqa: BLE001 - 浏览器进程可能已崩溃
-                logger.warning("创建浏览器上下文失败，重建浏览器进程", exc_info=True)
-                await self.reset()
-                browser = await self.get_browser()
+            except Exception:  # noqa: BLE001 - 上下文创建失败
+                logger.warning("创建浏览器上下文失败，重试一次", exc_info=True)
+                if not self.running:
+                    # 只有「进程真的断开」才重建。原来这里无条件 reset()，
+                    # 一次 context 创建失败会把同进程其它正在抢购的 context
+                    # 一起销毁（最多 purchase_browser_max_concurrency 个账号）。
+                    logger.warning("浏览器进程已断开，重建浏览器进程")
+                    await self.reset()
+                    browser = await self.get_browser()
                 context = await create_context(browser, storage_state, proxy)
         except Exception:
             async with self._lock:

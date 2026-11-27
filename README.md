@@ -130,6 +130,89 @@ adb push . /data/local/tmp/serverhub-app/
 
 管理接口默认读取 `X-Admin-Token`。生产环境应设置非空的 `ADMIN_TOKEN`，并通过 HTTPS 或受信任的内网隧道访问服务。
 
+### 加固后的默认行为（与旧版本不同，升级时请注意）
+
+| 行为 | 旧版本 | 现在 |
+| --- | --- | --- |
+| `ADMIN_TOKEN` 为空 | 管理接口**无鉴权** | `APP_ENV=dev` 仍放行；非 dev 直接返回 `503`（失败关闭） |
+| `/docs`、`/redoc`、`/openapi.json` | 始终开启 | dev 开启；生产需显式 `ENABLE_DOCS=true` |
+| `DEBUG` 缺省值 | `true`（异常堆栈回给请求方） | `false` |
+| `SEED_DEMO_KEYS` 缺省值 | `true`（写入固定可猜的演示卡密） | `false` |
+| `LOGIN_STATE_KEY` | 单一 Fernet key | 支持 `新key,旧key`（首个加密、其余解密），可轮换 |
+| 卡密状态轮询接口 | 无限速 | 独立限速（基础额度 × 6/分钟） |
+
+推荐的生产配置：
+
+```dotenv
+APP_ENV=production
+DEBUG=false
+ADMIN_TOKEN=<32 字节以上随机串>
+LOGIN_STATE_KEY=<Fernet key>
+ENABLE_DOCS=false
+SEED_DEMO_KEYS=false
+PUBLIC_RATE_LIMIT_PER_MINUTE=120
+```
+
+代理节点配置文件含线路凭据，部署后请收紧权限（POSIX）：
+
+```bash
+chmod 700 data/singbox && chmod 600 data/singbox/*.json
+chmod 600 data/*.db logs/*.log
+```
+
+### 审计报告
+
+本仓库附带完整审计与优化记录（含 153 条结论、约 180 条离线回归断言）：
+
+- `audit/AUDIT_REPORT.md` —— 总报告（结论统计、高危清单、验证证据、上线检查清单）
+- `audit/findings-A.md` … `findings-D.md`、`findings-LEAD.md` —— 分域明细
+- `audit/optimizations.patch` —— 全量改动补丁
+- `audit/repro_*.py`、`audit/smoke_api.py` —— 可复跑的回归脚本（离线、不联网）
+
+## 排队与分批（每个场次只抢排好队的 N 张）
+
+抢购不是"谁点得快谁先打"：所有卡密按入队顺序（`created_at`）排成一条 FIFO 队列，
+按配置切成小队，**每个场次只执行一队**，排在后面的自动顺延到下一个场次。
+
+```
+排队顺序:  卡1 卡2 卡3 卡4 卡5 | 卡6 卡7 卡8 卡9 卡10 | 卡11 卡12
+执行场次:  10:00 场（第 1 批）  |  15:00 场（第 1 批）  |  次日 10:00 场
+```
+
+| 配置 | 默认 | 作用 |
+| --- | --- | --- |
+| `PURCHASE_BATCH_SIZE` | 5 | 每个场次（每批）执行多少张卡密 |
+| `PURCHASE_BATCHES_PER_SESSION` | 1 | 同一场次内分几波 |
+| `PURCHASE_BATCH_WAVE_GAP_SECONDS` | 60 | 同场次相邻两波的错峰间隔（秒） |
+| `PURCHASE_QUEUE_SESSIONS_AHEAD` | 24 | 分批向前看多少个场次 |
+
+排批是**幂等 + 自愈**的：调度器每个 tick 都会重算一次，重复调用结果不变；
+如果进程停机错过了某个场次，下一次 tick 会把这些卡密自动顺延到未来场次
+（不会变成一条无用的"场次已结束"失败记录）。
+
+### 用户怎么看到自己的批次
+
+`GET /api/v1/keys/{key}/purchase/status` 与 `POST /api/v1/keys/{key}/purchase/start`
+的响应里新增了这些字段（旧前端忽略即可，`message` 里也有人话版本）：
+
+```json
+{
+  "status": "queued",
+  "message": "排队中：第 1 批（2026-11-28 15:00 场次），每批 5 张，你在本批第 2 位，前面还有 6 张，预计 2026-11-28 14:59 开抢",
+  "batch_no": 1,
+  "batch_size": 5,
+  "batch_session": "2026-11-28 15:00",
+  "queue_position": 7,
+  "queue_ahead": 6,
+  "in_batch_position": 2,
+  "scheduled_for": "2026-11-28 14:59:00"
+}
+```
+
+因为批次文案直接落在既有的 `message` 字段里，**现有前端页面不需要改动**即可显示
+"第几批 / 哪一场 / 本批第几位 / 前面还有几张"。管理后台另有
+`GET /api/v1/admin/queue/batches` 可按场次/批次查看排队总览。
+
 ## 数据与安全边界
 
 以下内容只属于本地运行数据，不应提交到 Git：

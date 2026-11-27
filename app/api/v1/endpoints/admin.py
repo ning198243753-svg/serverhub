@@ -6,8 +6,9 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import delete, func, select
 
 from app.api.deps import DbSession, require_admin
-from app.core.timeutil import now_local
+from app.core.timeutil import now_local, to_local_iso
 from app.models.card_key import CardKey, utcnow
+from app.models.purchase_job import PurchaseJob as PurchaseJobRecord
 from app.schemas.admin import (
     AdminKeyBatchCreate,
     AdminKeyCreate,
@@ -16,6 +17,10 @@ from app.schemas.admin import (
     AdminKeyLogsResponse,
     AdminKeyUpdate,
     AdminLoginCheckResponse,
+    AdminQueueBatch,
+    AdminQueueBatchesResponse,
+    AdminQueueCard,
+    AdminQueueSession,
     AdminStatsResponse,
     BatchLoginCheckStartResponse,
     BatchLoginCheckStatusResponse,
@@ -43,6 +48,14 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
+# 排队批次总览另起一个前缀：/admin/queue/batches。
+# 不能挂在上面的 /admin/keys 下（那是卡密资源前缀，且会被 /{key_id} 吃掉）。
+queue_router = APIRouter(
+    prefix="/admin/queue",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+)
+
 
 def _new_key() -> str:
     suffix = uuid.uuid4().hex[:8].upper()
@@ -63,6 +76,51 @@ async def _get_or_404(db: DbSession, key_id: int) -> CardKey:
             detail="卡密记录不存在",
         )
     return card
+
+
+async def _queue_meta(db: DbSession, keys: list[str]) -> dict[str, dict]:
+    """批量取这批卡密的排队批次信息（一次查询，避免每行 N+1）。"""
+    if not keys:
+        return {}
+
+    # 全队列顺序 → 位次：与 purchase_queue.queue_snapshot 的 queue_position 同源
+    queued_keys = (
+        await db.execute(
+            select(PurchaseJobRecord.card_key)
+            .where(PurchaseJobRecord.status == "queued")
+            .order_by(
+                PurchaseJobRecord.created_at.asc(),
+                PurchaseJobRecord.id.asc(),
+            )
+        )
+    ).scalars().all()
+    positions = {card_key: idx for idx, card_key in enumerate(queued_keys, start=1)}
+
+    rows = (
+        await db.execute(
+            select(PurchaseJobRecord)
+            .where(
+                PurchaseJobRecord.card_key.in_(keys),
+                PurchaseJobRecord.status.in_(["queued", "running"]),
+            )
+            .order_by(PurchaseJobRecord.id.asc())
+        )
+    ).scalars().all()
+
+    meta: dict[str, dict] = {}
+    chosen: dict[str, str] = {}
+    for job in rows:
+        # 正常只有一条活动任务（active_key 唯一）；历史遗留多条时优先 queued
+        if chosen.get(job.card_key) == "queued":
+            continue
+        chosen[job.card_key] = job.status
+        meta[job.card_key] = {
+            "batch_no": job.batch_no,
+            "batch_session": job.batch_session,
+            "heartbeat_at": to_local_iso(job.heartbeat_at),
+            "queue_position": positions.get(job.card_key),
+        }
+    return meta
 
 
 @router.get(
@@ -105,13 +163,21 @@ async def list_keys(
     )
     cards = result.scalars().all()
 
+    # 行内增量：批次号 / 批次场次 / 心跳 / 队列位次（旧前端忽略即可）
+    meta = await _queue_meta(db, [card.key for card in cards])
+    items: list[AdminKeyItem] = []
+    for card in cards:
+        item = AdminKeyItem.model_validate(card, from_attributes=True)
+        extra = meta.get(card.key)
+        if extra:
+            item = item.model_copy(update=extra)
+        items.append(item)
+
     return AdminKeyListResponse(
         total=total,
         page=page,
         page_size=page_size,
-        items=[
-            AdminKeyItem.model_validate(card, from_attributes=True) for card in cards
-        ],
+        items=items,
     )
 
 
@@ -601,3 +667,69 @@ async def delete_key(key_id: int, db: DbSession) -> None:
     await db.execute(delete(CardKey).where(CardKey.id == card.id))
     await db.commit()
     await log_event("admin", "card_delete", f"删除卡密 {key}", key=key)
+
+
+@queue_router.get(
+    "/batches",
+    response_model=AdminQueueBatchesResponse,
+    summary="排队批次总览（场次 → 批次 → 卡密）",
+)
+async def queue_batches(db: DbSession) -> AdminQueueBatchesResponse:
+    """运维视角：本场 5 张是谁、下一场是谁。
+
+    数据来源只有 `purchase_jobs.status='queued'`：running/终态任务不再占位，
+    把它算进批次会让「本场还剩几个名额」失真。没有批次信息的排队任务
+    （升级前老任务、名额不足等后续场次的）单列在 `unassigned`。
+    """
+    rows = (
+        await db.execute(
+            select(PurchaseJobRecord)
+            .where(PurchaseJobRecord.status == "queued")
+            .order_by(
+                PurchaseJobRecord.batch_session.asc(),
+                PurchaseJobRecord.batch_no.asc(),
+                PurchaseJobRecord.created_at.asc(),
+                PurchaseJobRecord.id.asc(),
+            )
+        )
+    ).scalars().all()
+
+    grouped: dict[str, dict[int, list[AdminQueueCard]]] = {}
+    unassigned: list[AdminQueueCard] = []
+    for job in rows:
+        card = AdminQueueCard(
+            key=job.card_key,
+            job_id=job.id,
+            region=job.region,
+            status=job.status,
+        )
+        if not job.batch_session:
+            unassigned.append(card)
+            continue
+        grouped.setdefault(job.batch_session, {}).setdefault(
+            int(job.batch_no or 1), []
+        ).append(card)
+
+    sessions = [
+        AdminQueueSession(
+            session=session,
+            batches=[
+                AdminQueueBatch(
+                    batch_no=batch_no,
+                    count=len(cards),
+                    cards=cards,
+                    ready_at=purchase_queue.scheduled_at_text(
+                        purchase_queue.batch_ready_at(session, batch_no)
+                    ),
+                )
+                for batch_no, cards in sorted(batches.items())
+            ],
+        )
+        for session, batches in sorted(grouped.items())
+    ]
+    return AdminQueueBatchesResponse(
+        batch_size=purchase_queue.batch_size(),
+        capacity_per_session=purchase_queue.session_capacity(),
+        sessions=sessions,
+        unassigned=unassigned,
+    )

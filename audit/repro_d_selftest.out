@@ -1,0 +1,58 @@
+本次校准失败，沿用上次偏移 +120ms
+
+== 1. time_sync：NTP 报文校验 ==
+[PASS] 1.1 正常报文：新旧都得到≈+120ms — new=119ms old=119ms
+[PASS] 1.2 全 0（未同步）报文：旧实现算出天文数字，新实现丢弃 — old=-3973228800005ms new=None
+[PASS] 1.3 client 模式回显（mode=3）被丢弃 — old=-5ms new=None
+[PASS] 1.4 stratum=16（非法）被丢弃
+[PASS] 1.5 短包：旧实现抛 struct.error，新实现返回 None — old=struct.error(unpack requires a buffer of 48 bytes) new=None
+[PASS] 1.6 往返 >2s 的样本被丢弃（排队/重传不可信） — old=-1400ms new=None
+[PASS] 1.7 越界偏移（30 天）超出 sanity 上限，调用侧会丢弃 — raw=2592000000ms > limit=43200000ms
+
+== 2. time_sync：HTTP Date 头 ==
+[PASS] 2.1 秒截断偏差补偿 500ms（旧 +600 / 新 -1100 不一致是预期） — old=-600ms new=-1100ms bias=500ms
+[PASS] 2.2 无时区 Date 按 UTC 解释（不受本机时区影响） — old=-28800600ms new=-1100ms（本机时区偏移 28800000ms）
+[PASS] 2.3 本机非 UTC 时，旧实现偏差≈一个时区 — old=-28800600ms
+[PASS] 2.4 缺 Date 头 / 乱码返回 None
+
+== 3. tencent：退避溢出 & 上游 code 归一化 ==
+[PASS] 3.1 限频 1500 次后退避不再抛 OverflowError — old=OverflowError(int too large to convert to float) new=2.106s
+[PASS] 3.2 退避为 0（配置不退避）时保持 0，不引入睡眠
+[PASS] 3.3 _code_int 归一化 str/int/float，拒绝 bool/非数字 — 异常项={}
+[PASS] 3.4 旧实现直接 int 比较：字符串码永远不命中 — 旧: '1100205' != 1100205 → 限频/迟到/售罄分支静默失效
+
+== 4. notify：脱敏、重试、webhook 保密 ==
+[PASS] 4.1 5xx 触发有限重试（2×500 后成功） — requests=3
+[PASS] 4.2 cookie 字段被整体打码 — {"event":"purchase_success","title":"抢单成功 KM-2025-AAAA-BBBB","message":"订单号 123","detail":{"order_no":"202611270001","cookie":"ske***89","csrf_token":"012***ef"
+[PASS] 4.3 内联 cookie 片段被打码
+[PASS] 4.4 业务字段未被误伤
+[PASS] 4.5 日志不出现 webhook URL / SendKey — logs=[]
+[PASS] 4.6 4xx 不重试（避免对 4xx 反复打扰） — requests=1
+[PASS] 4.7 传输层超时重试后成功 — attempts=2
+
+== 5. tencent.rapid_purchase_http：畸形 JSON / 超时 / 繁忙 ==
+[PASS] 5.1 畸形/非 dict/非 JSON/繁忙 全部不崩，最终拿到成功单 — success=True deal={'deal_names': ['4核4G'], 'big_deal_no': 'D-9001'} elapsed=0.01s
+[PASS] 5.2 有界结束（无无限重试） — elapsed=0.01s
+
+== 6. tencent.rapid_purchase_http：传输层全失败 ==
+[PASS] 6.1 连续传输失败 → (False, {'__transport_failed': N}) 契约不变 — deal={'__transport_failed': 1}
+
+== 7. tencent.rapid_purchase_fanout：字符串码限频 + 退出条件 ==
+[PASS] 7.1 字符串 code '1100205' 被识别为系统繁忙（旧实现不休息） — requests=3 gaps=[0.125, 0.219]
+[PASS] 7.2 齐射在额度用尽后提前收尾（不再空转到 deadline） — elapsed=1.75s requests=3（空转到 deadline 需≈3.2s）
+[PASS] 7.3 契约不变：未抢到返回 (False, None) — (False, None)
+
+== 8. tencent：CSRF 拒绝契约 / 畸形 body 探测 ==
+[PASS] 8.1 do_goods_http_once 仍抛 CsrfRejected（调用方依赖此契约） — CsrfRejected(CSRF-ERROR)
+[PASS] 8.2 check_goods_available 遇非 JSON body 返回 None 而非崩溃 — probe=None
+[PASS] 8.3 客户端复用：同 loop 同参数返回同一实例
+
+== 9. check_login_http 契约 & 时间偏移缓存 ==
+[PASS] 9.1 已登录返回 True（复用客户端后语义不变） — valid=True
+[PASS] 9.2 4xx 视为无法确认返回 None（不会被误判为登录失效） — result=None
+[PASS] 9.3 缓存命中不重复对时 — first=120 second=120 sync_calls_after_2nd=1 total=3
+[PASS] 9.4 刷新失败沿用上次成功值（不再静默清 0） — third=120
+[PASS] 9.5 恢复后采用新值 — fourth=60
+
+====================================================================
+总计 36 项，通过 36 项，失败 0 项

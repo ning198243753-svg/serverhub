@@ -7,6 +7,7 @@
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -107,23 +108,47 @@ def load() -> Activity:
 
 
 _cache: Activity | None = None
+_cache_stamp: tuple[int, int] | None = None
+_lock = threading.Lock()
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def current() -> Activity:
-    global _cache
-    if _cache is None:
-        _cache = load()
+    """读当前活动配置；文件被改动（任何 worker）后自动重新加载。"""
+    global _cache, _cache_stamp
+
+    path = config_path()
+    stamp = _stamp(path)
+    cached = _cache
+    if cached is not None and stamp == _cache_stamp:
+        return cached
+
+    with _lock:
+        if _cache is not None and stamp == _cache_stamp:
+            return _cache
+        loaded = load()
+        _cache = loaded
+        _cache_stamp = _stamp(path)
         logger.info(
             "活动配置: %s (act_id=%s, activity_id=%s, 来源 %s)",
-            _cache.name,
-            _cache.act_id,
-            _cache.activity_id,
-            _cache.source,
+            loaded.name,
+            loaded.act_id,
+            loaded.activity_id,
+            loaded.source,
         )
-    return _cache
+        return loaded
 
 
 def reload() -> Activity:
-    global _cache
-    _cache = None
+    global _cache, _cache_stamp
+    with _lock:
+        _cache = None
+        _cache_stamp = None
     return current()
