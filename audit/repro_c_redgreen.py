@@ -1,4 +1,7 @@
-"""repro_c_redgreen.py — 红/绿证据：用 git HEAD（修复前）版本复现缺陷。
+"""repro_c_redgreen.py — 红/绿证据：用修复前的基线提交复现缺陷。
+
+注意：基线固定为 `8471e54`（仓库发布提交），**不要用 HEAD** ——
+修复一旦被提交，HEAD 就是「已修复」版本，RED 断言会全部变成假失败。
 
 不修改工作区：用 `git show HEAD:<path>` 把旧文件读进临时模块执行，
 对比「旧行为（红）」与「新行为（绿）」。全程离线、不起进程。
@@ -27,16 +30,19 @@ def check(name, cond, detail=""):
         FAILED.append(name)
 
 
+BASELINE = "8471e54"  # 修复前的发布提交，RED 断言的对照基线
+
+
 def load_head(path: str, name: str):
     src = subprocess.run(
-        ["git", "show", f"HEAD:{path}"],
+        ["git", "show", f"{BASELINE}:{path}"],
         cwd=ROOT, capture_output=True, text=True, check=True,
         # 源码是 UTF-8；Windows 默认按 GBK 解码会在注释里直接 UnicodeDecodeError
         encoding="utf-8", errors="replace",
     ).stdout
     module = types.ModuleType(name)
     module.__file__ = str(ROOT / path)
-    exec(compile(src, f"HEAD:{path}", "exec"), module.__dict__)  # noqa: S102
+    exec(compile(src, f"{BASELINE}:{path}", "exec"), module.__dict__)  # noqa: S102
     return module
 
 

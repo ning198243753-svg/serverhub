@@ -139,3 +139,34 @@ nohup sh /data/adb/modules/serverhub/service.sh >> $B/logs/watchdog.log 2>&1 &
 3. 手机 DB 目前 `purchase_jobs=0`：分批/心跳逻辑在真实抢购前只有离线回归覆盖，建议下一场次前用一条测试卡密走一遍 `purchase/start` → `purchase/status` 观察 `batch_no` 是否正确。
 4. `front_dist/` 未重建（仓库里没有前端源码），批次信息靠 `message` 字段展示；管理台的 `queue/batches` 可视化要等前端重建。
 5. 备份文件会累积（`app.bak.*` / `app.db.bak.*`），建议保留最近 2 份后清理。
+
+---
+
+## 9. 第二次原地更新（2026-11-27 23:44）：抢购通道修复 + 参数在线可调
+
+同一套流程（`audit/deploy_phone_update.sh`）再跑一次，备份为
+`app.bak.20261127-234441` / `app.db.bak.20261127-234441`。
+
+内容：
+- `_wait_until_session_start` 两段式（粗等留 50ms + 2ms 单调收尾）
+- 开售前识别 CSRF 已失效 → **T0 之前**改道浏览器
+- `|offset| ≥ 300ms` 时把对时偏差写进任务日志
+- 抢购参数在线可调：`/api/v1/admin/seckill/config`（GET/PATCH）、`/admin/seckill/reset`
+
+设备端验收（`audit/verify_phone_seckill.sh`，实测）：
+
+```
+GET  /admin/seckill/config  -> 200，values 41 键 / schema 41 条 / 6 组
+      purchase_mode=http（来自 .env 的 PURCHASE_HTTP_FIRST=true）
+PATCH 同值                 -> 200（写入路径通，行为不变）
+PATCH 越界 9999            -> 400 参数校验失败（不生效）
+PATCH admin_token（白名单外）-> 400 不在可在线调整的白名单里
+```
+
+其余回归复用 `audit/verify_phone.sh`：health 200（本地+公网）、无 token 401、
+带 token 200、`/admin/queue/batches` 正常、卡密查询返回 PNG 二维码、
+`/login/qr` 200、迁移三列 + 10 索引在位、`purchase_jobs` 仍为 0 行。
+
+清理：取证用的 `/sdcard/seckill_audit/`（含 app.db 快照，里面有登录态）与所有
+`/sdcard/*.tgz`、`*.sh` 已删除，避免世界可读的卡上残留业务数据。
+

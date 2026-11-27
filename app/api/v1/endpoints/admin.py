@@ -21,6 +21,8 @@ from app.schemas.admin import (
     AdminQueueBatchesResponse,
     AdminQueueCard,
     AdminQueueSession,
+    AdminSeckillConfigResponse,
+    AdminSeckillConfigUpdate,
     AdminStatsResponse,
     BatchLoginCheckStartResponse,
     BatchLoginCheckStatusResponse,
@@ -52,6 +54,17 @@ router = APIRouter(
 # 不能挂在上面的 /admin/keys 下（那是卡密资源前缀，且会被 /{key_id} 吃掉）。
 queue_router = APIRouter(
     prefix="/admin/queue",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+)
+
+# 抢购参数在线可调（增量）：/admin/seckill/config、/admin/seckill/reset。
+# 说明：app/api/v1/router.py 里只 include 了 admin.router 与 admin.queue_router，
+# 本次改动范围不包含 router.py，所以模块末尾把这三条路由**对象**直接并进
+# admin.router.routes —— include_router 是按 route.path 原样复制的，
+# 本 router 的 /admin 前缀已在 APIRouter(prefix=...) 阶段施加，不会被二次加前缀。
+seckill_router = APIRouter(
+    prefix="/admin/seckill",
     tags=["admin"],
     dependencies=[Depends(require_admin)],
 )
@@ -733,3 +746,73 @@ async def queue_batches(db: DbSession) -> AdminQueueBatchesResponse:
         sessions=sessions,
         unassigned=unassigned,
     )
+
+
+# ---------------------------------------------------------------------------
+# G 期增量：抢购参数在线可调（立即生效，不用改 .env、不用重启）
+# 白名单 / 校验 / 持久化 / 热应用全部在 app/services/runtime_config.py，
+# 这里只做 HTTP 适配：非法值 → 400（整批拒绝，半批不生效）。
+# ---------------------------------------------------------------------------
+@seckill_router.get(
+    "/config",
+    response_model=AdminSeckillConfigResponse,
+    summary="查看抢购可调参数（当前生效值 / 默认值 / 白名单 / 来源）",
+)
+async def get_seckill_config() -> AdminSeckillConfigResponse:
+    """`values` 是当前**生效值**：有运行时覆盖用覆盖值，否则用 env/默认值。"""
+    return AdminSeckillConfigResponse(**runtime_config.describe())
+
+
+@seckill_router.patch(
+    "/config",
+    response_model=AdminSeckillConfigResponse,
+    summary="在线调整抢购参数（校验 → 原子落盘 → 立即生效）",
+)
+async def patch_seckill_config(
+    payload: AdminSeckillConfigUpdate,
+) -> AdminSeckillConfigResponse:
+    """一组键值一起提交：任何一个键类型/范围不合法 → 整批 400，谁都不生效。
+
+    合法则写入 `data/runtime.json` 的 `"seckill"` 子对象，并把新值
+    `setattr(settings, ...)` —— 抢购代码是调用时读 `settings.*`，下一次调用即生效。
+    """
+    try:
+        runtime_config.update_values(payload.values)
+    except runtime_config.ConfigValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"message": str(exc), "problems": exc.problems},
+        ) from exc
+
+    await log_event(
+        "admin",
+        "seckill_config_update",
+        "在线调整抢购参数：" + ", ".join(sorted(payload.values)),
+        detail={str(key): str(value) for key, value in payload.values.items()},
+    )
+    return AdminSeckillConfigResponse(**runtime_config.describe())
+
+
+@seckill_router.post(
+    "/reset",
+    response_model=AdminSeckillConfigResponse,
+    summary="恢复默认（清空运行时覆盖，回到 env/默认值）",
+)
+async def reset_seckill_config(
+    include_purchase_mode: bool = Query(
+        default=True,
+        description="是否连 purchase_mode（抢购通道）一起恢复默认",
+    ),
+) -> AdminSeckillConfigResponse:
+    runtime_config.reset(include_purchase_mode=include_purchase_mode)
+    await log_event(
+        "purchase_mode" if include_purchase_mode else "admin",
+        "seckill_config_reset",
+        "抢购参数恢复默认"
+        + ("（含抢购通道）" if include_purchase_mode else "（保留抢购通道）"),
+    )
+    return AdminSeckillConfigResponse(**runtime_config.describe())
+
+
+# /admin/seckill/* 由 app/api/v1/router.py 显式 include_router(admin.seckill_router)
+# 挂载（与 admin.queue_router 同样的方式），这里不再手工 extend routes。

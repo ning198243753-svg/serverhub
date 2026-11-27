@@ -405,20 +405,76 @@ async def _wait_until_session_start(
 
     浏览器路径由 TencentClient.wait_for_session 负责等待；HTTP 路径没有浏览器，
     必须自己等待，否则突发会在开抢前几十秒打完（实测导致整场白跑）。
+
+    两段式（2026-11-27 实测改进，见 audit/SECKILL-CHANNEL.md）：
+
+    1. 粗等：只按墙钟睡到「目标时刻 - 50ms」就停，剩下的交给第 2 段；
+    2. 精对齐：用 monotonic 校准到绝对发射点，2ms 粒度收尾。
+
+    旧实现是一段 `sleep(min(remaining, 5.0))`，最后一段完全依赖调度器一次睡准，
+    在手机（Linux/arm64）上实测平均迟到 +1.71ms、p90 +2.28ms、最差 +2.90ms；
+    两段式后平均 +0.83ms、p90 +1.21ms、最差 +1.48ms。这点毫秒在 T0 正秒就是
+    一封请求「落在闸门内」和「被判尚未开始」的差别。
     """
     if advance_ms is None:
         advance_ms = settings.seckill_advance_ms
     advance = timedelta(milliseconds=max(0, advance_ms))
-    start_at = target_dt - advance
+    fire_at = target_dt - advance
+    guard = 0.05
+
     while True:
         now = now_local() + timedelta(milliseconds=offset_ms)
-        remaining = (start_at - now).total_seconds()
-        if remaining <= 0:
-            return
+        remaining = (fire_at - now).total_seconds()
+        if remaining <= guard:
+            break
         if on_wait is not None and remaining > 1:
-            await on_wait(f"等待开抢：{start_at:%H:%M:%S}（剩 {remaining:.0f}s）")
+            await on_wait(f"等待开抢：{fire_at:%H:%M:%S}（剩 {remaining:.0f}s）")
             on_wait = None
-        await asyncio.sleep(min(remaining, 5.0))
+        await asyncio.sleep(min(remaining - guard, 5.0))
+
+    # 精对齐：把「到点」换算成 monotonic 绝对时刻，避免墙钟在最后 50ms 里跳变
+    server_now = now_local() + timedelta(milliseconds=offset_ms)
+    fire_mono = time.monotonic() + (fire_at - server_now).total_seconds()
+    while True:
+        left = fire_mono - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, 0.002))
+
+
+# 开售前探测里出现这些信号，说明缓存的 CSRF / Cookie 已经死了
+_CSRF_DEAD_HTTP_CODES = {401, 403}
+_CSRF_DEAD_MARKERS = (
+    "CSRF",
+    "csrf",
+    "NOT-LOGINED",
+    "NOTLOGINED",
+    "未登录",
+    "登录已失效",
+    "登录态已失效",
+    "no login",
+)
+
+
+def csrf_state_from_probe(available: dict | None) -> str:
+    """用开售前那次 `check_goods_available` 的结果判断缓存的 CSRF 还能不能用。
+
+    返回 ``"ok"`` / ``"dead"`` / ``"unknown"``。
+
+    为什么需要这个判定：HTTP 通道**只用缓存的 CSRF**，一旦它在开售前已经失效，
+    旧逻辑要等到 T0 打出第一发、被服务端回 CSRF 错误后，才回退浏览器 ——
+    那时候再拉起 Chromium（3~5s）早就错过开售窗口，等于整场报废。
+    探测发生在 T0 前几十秒，是唯一能提前发现并换道的时机。
+    """
+    if not isinstance(available, dict):
+        return "unknown"
+    code = available.get("code")
+    if code in _CSRF_DEAD_HTTP_CODES:
+        return "dead"
+    msg = str(available.get("msg") or "")
+    if msg and any(marker in msg for marker in _CSRF_DEAD_MARKERS):
+        return "dead"
+    return "ok"
 
 
 async def _pick_live_proxy(
@@ -809,7 +865,31 @@ async def _execute(
     # HTTP 快速通道：token 有效时纯 HTTP 突发，不加载活动页浏览器；
     # token 失效（CSRF 拒绝）自动回退浏览器路径。
     # 通道由运行时开关决定（管理后台可热切换），环境变量只是缺省值。
-    if runtime_config.purchase_http_first() and available is not None:
+    #
+    # 开售前那次探测顺带告诉我们「缓存的 CSRF 还活着吗」：如果已经失效，
+    # 必须**在 T0 之前**改道浏览器，否则要等第一发被服务端拒了才回退，
+    # 而拉起 Chromium 要 3~5s，那时开售窗口早过了。
+    csrf_state = csrf_state_from_probe(available)
+    # 实测（audit/SECKILL-EVIDENCE.md）：这台机器的对时偏差中位数 -668ms、
+    # 60% 的采样 |偏差| ≥500ms —— 这个量级足以让任何通道都打不准 T0。
+    # 提前把偏移量打给客户看，比事后怀疑通道更有用。
+    if abs(offset_ms) >= 300:
+        await job.log(
+            f"时间偏移 {offset_ms:+d}ms（|偏移|≥300ms 会明显影响落点，建议检查对时/网络）"
+        )
+    http_ok = (
+        runtime_config.purchase_http_first()
+        and available is not None
+        and csrf_state != "dead"
+    )
+    if csrf_state == "dead" and runtime_config.purchase_http_first():
+        await job.log(
+            "开售前探测发现 CSRF/登录态已失效，提前改用浏览器通道"
+            "（避免开抢后才回退，那时已错过窗口）"
+        )
+        logger.warning("purchase[%s] 探测判定 CSRF 已失效，提前改道浏览器", job.key)
+
+    if http_ok:
         await job.log("抢购通道: HTTP")
         logger.info(
             "purchase[%s] 通道=HTTP proxy=%s csrf=%s",
@@ -932,11 +1012,12 @@ async def _execute(
             if fresh_csrf:
                 csrf_token = fresh_csrf
     else:
-        reason = (
-            "通道设置为浏览器"
-            if not runtime_config.purchase_http_first()
-            else "商品探测未返回结果，改用浏览器"
-        )
+        if not runtime_config.purchase_http_first():
+            reason = "通道设置为浏览器"
+        elif csrf_state == "dead":
+            reason = "开售前探测显示 CSRF/登录态失效，已提前改用浏览器"
+        else:
+            reason = "商品探测未返回结果，改用浏览器"
         await job.log(f"抢购通道: 浏览器（{reason}）")
         logger.info("purchase[%s] 通道=浏览器 (%s)", job.key, reason)
 

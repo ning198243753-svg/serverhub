@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.common import LocalDatetime
 from app.schemas.key import CARD_KEY_PATTERN
@@ -235,3 +235,48 @@ class AdminStatsResponse(BaseModel):
     order_paid: int
     order_failed: int
     by_region: dict[str, int]
+
+
+# ---- G 期：抢购参数在线可调（/admin/seckill/config）----
+# 全部为新增模型，不改动既有响应结构。
+TunableKind = Literal["int", "float", "bool", "str"]
+
+
+class AdminSeckillTunableSchema(BaseModel):
+    """一个可在线调整参数的白名单声明。"""
+
+    key: str = Field(description="Settings 字段名")
+    kind: TunableKind = Field(description="取值类型：int/float/bool/str")
+    group: str = Field(description="分组：通道与批量/并发/时序/齐射/退避/行为")
+    doc: str = Field(description="中文说明")
+    unit: str = Field(default="", description="单位（毫秒/秒/次…）")
+    min: float | int | None = Field(default=None, description="闭区间下限（布尔类为空）")
+    max: float | int | None = Field(default=None, description="闭区间上限（布尔类为空）")
+    choices: list[str] | None = Field(
+        default=None, description="枚举取值（仅字符串类有）"
+    )
+
+
+class AdminSeckillConfigUpdate(BaseModel):
+    """PATCH body：一次提交一组键值；任何一个非法则整批拒绝。"""
+
+    values: dict[str, Any] = Field(
+        description="键（Settings 字段名）→ 新值",
+        examples=[{"seckill_http_concurrency": 4, "seckill_abort_on_success": False}],
+    )
+
+
+class AdminSeckillConfigResponse(BaseModel):
+    """当前生效值 / 默认值 / 白名单 / 来源 / 文件路径。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    values: dict[str, Any] = Field(default_factory=dict, description="当前生效值")
+    defaults: dict[str, Any] = Field(default_factory=dict, description="env/默认值")
+    schema_: list[AdminSeckillTunableSchema] = Field(
+        default_factory=list, alias="schema", description="白名单声明"
+    )
+    source: dict[str, str] = Field(
+        default_factory=dict, description="每个键的来源：runtime / env"
+    )
+    path: str = Field(default="", description="运行时配置文件路径")
